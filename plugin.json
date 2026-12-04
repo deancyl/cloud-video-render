@@ -1,0 +1,12 @@
+{
+  "name": "cloud-video-render",
+  "displayName": "Cloud Video Render",
+  "description": "Orchestrate offline multi-account cloud video rendering from a portable manifest via /gemini-web (optional AI keyframes/I2V clips), Google Colab GPU/CPU (3-tier Free T4 -> Pro -> Free CPU fallback, headless self-destruct, h264_nvenc/libx264), and isolated Google Drive persistence with dynamic eta_sec tracking.",
+  "version": "1.2.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "检查 cloud-video-render 云端渲染环境、Colab 与 Google Drive 连通状态",
+    "按我的分镜 manifest 提交一次线上离线 1080P 视频渲染，并输出 Google Drive 追踪链接",
+    "查询我正在云端运行的视频渲染任务进度，完成后自动从 Google Drive 拉回成品"
+  ]
+}

@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+data/jobs/
+data/bundles/
+data/outputs/
+data/*.json
+logs/*.log
+config/config.json
+*.zip

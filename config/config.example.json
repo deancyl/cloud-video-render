@@ -1,0 +1,23 @@
+{
+  "name": "cloud-video-render",
+  "version": "1.2.0",
+  "description": "结合 gemini-web 与 Colab GPU 的线上离线视频渲染工具（支持 Google Drive 持久化、多账号隔离与 Pro 离线自毁）",
+  "settings": {
+    "log_level": "INFO",
+    "colab_bridge_dir": "../colab-bridge",
+    "gemini_web_bridge_dir": "../gemini-web-bridge",
+    "ai_video_workspace_dir": "./sample_workspace",
+    "default_colab_account": "",
+    "drive_quota_projects": {},
+    "drive_root_folder": "Antigravity_Cloud_Video_Renders",
+    "drive_root_paths": {
+      "pro_account": ["colab", "cloud-video-render"]
+    },
+    "locked_drive_prefixes": {
+      "pro_account": ["colab", "cloud-video-render"]
+    },
+    "pro_low_ccu_threshold": 15.0,
+    "default_gpu": "T4",
+    "default_ffmpeg_win": "ffmpeg"
+  }
+}
