@@ -1,30 +1,28 @@
-# cloud-video-render (v1.2.0)
+# cloud-video-render (v2.0.0)
 
-结合 `/gemini-web`（AI 净图与 I2V 动态镜头补齐）、`/colab`（线上 GPU/CPU 三级弹性渲染）与 **Google Drive API v3**（多账号隔离持久化与成片回传）的线上离线视频渲染工具，并打包为独立 Antigravity 插件 `/cloud-video-render`。
+结合 `/gemini-web`（可选 AI 净图与 I2V 动态镜头补齐）、`/colab`（常驻 NDJSON 桥接池 + GPU/CPU 三级弹性渲染 + 0-CCU 排卡）、**Google Drive API v3**（多账号隔离持久化 + 3 态授权引导）与 **独立桌面 Studio（GUI + 右下角托盘 + 3 张傻瓜渲染预设卡）** 的线上离线视频渲染工具，并打包为独立 Antigravity 插件 `/cloud-video-render`。
 
-## 作为 Antigravity 独立插件安装与升级
-
-本工具源码保留在工作区 `tools/cloud-video-render/`，与 `colab`、`gemini-web` 插件完全解耦。日常安装或升级热更新只需运行：
+## 快速启动独立桌面端（零黑框 + 右下角托盘）
 
 ```powershell
-# 一键初始化 .venv、同步插件包到 ~/.gemini/config/plugins/cloud-video-render/ 并执行 doctor 体检
+# 1. 一键初始化 .venv、安装依赖、同步插件并体检
 .\install.ps1
+
+# 2. 双击或运行纯 ASCII 脱钩引导器启动独立桌面窗口（默认 http://127.0.0.1:18815）
+wscript.exe .\run-gui.vbs
 ```
 
-安装后可在 Antigravity 的 Customizations 页面中随时开启、关闭或卸载，无需手动编辑 `~/.gemini/config/config.json`。
+## v2.0.0 核心特性
 
-## v1.2.0 核心特性
-
-1. **真正线上离线托管 + Pro 云端自毁**：本地打包并上传素材包到 Google Drive 后，Colab 通过 `nohup` 脱离 Jupyter Kernel 在后台渲染，本机可随时断开/休眠；Pro 账号默认开启 `--self-destruct`，成品与日志确认落盘 Google Drive 后由云端无头自毁 VM 避免空转扣费。
-2. **多账号 `cost_aware` 调度 + 三级 CPU 弹性兜底**：
-   - 未传 `--account` 时自动按 `cost_aware` 调度（`CPU`/`T4` 优先 Free 账号，`L4`/`A100`/`H100` 自动走高 CCU Pro 账号并支持低水位保护）。
-   - `--upscale none` 时若遇 Free `T4` `HTTP 503`/`429`/冷却，支持 `Free T4 -> 健康 Pro T4 -> Free CPU (cvr-cpu + libx264)` 自动无缝降级；日常无超分或 `--mini` 冒烟也支持直接 `--gpu CPU`（兼容 `NONE`/`NULL` 归一化）。
-   - `drive_quota_projects` 按账号隔离并自动启用各自 GCP 项目的 `drive.googleapis.com`；可通过 `locked_drive_prefixes` 将指定账号网盘读写强制隔离在 `colab/cloud-video-render/<job_id>/`。
-3. **动态 `eta_sec` 进度追踪与日志降噪**：Drive `status.json` 实时更新 `completed_segments`/`total_segments`、`completed_frames`/`total_frames`、`fps_effective` 与动态 `eta_sec`；云端自动静默 `urllib3`/`requests`/`PIL` 噪声日志与 tqdm/ANSI。
-4. **防误杀并行会话保护**：仅复用 `cvr-*` 命名且硬件匹配的托管会话；同账号运行 `asr-task`/`video-task` 等其他任务时默认拒杀并提示冲突（仅显式传 `--force-replace` 才替换）。
-5. **1:1 复刻 V14 Beta2 渲染管线 + 可选 CUDA AI 增强**：
-   - `--upscale realesrgan`：纯 PyTorch `RealESRGAN_x4plus_anime_6B` FP16 GPU 超分（720p -> 1080p，开启时禁止降级 CPU）。
-   - `--lipsync wav2lip`：人脸检出率阈值守卫（低于 60% 时平滑回退至 V14 2D 锚点口型引擎）。
+1. **独立桌面 Studio + 右下角托盘 + 3 张傻瓜预设卡**：
+   - 首页仅呈现 **⚡ 零成本快速出片 / 🎬 高清 AI 增强成片 / 🗣️ 数字人口型成片** 3 张场景卡，底部实时摘要条联动展示，专业参数折叠收纳；
+   - 托盘明确区分 **「退出桌面端（保留离线云渲染）」** 与 **「释放云端 GPU（停止全部算力）」**；内置脏表单守卫、增量防打断日志与旧后台热更新提醒（`buildStale`）。
+2. **P0 内核层全面加固**：
+   - 升级 `--serve` 常驻 NDJSON 桥接池 + `CREATE_NO_WINDOW` + 传输层断连自动淘汰重建，消除每次 RPC 冷启与黑框闪烁；
+   - 接通 `colab-bridge` 的 `wait_timeout_sec`（`--wait-for-gpu` 0-CCU 排卡）、`adopt_runtime`、`ErrorInfo` 精准错误码（`NO_RUNTIMES`/`ACCOUNT_DENYLISTED`）与 404 会话轮换；
+   - 修复 `--lipsync wav2lip` 禁止降级 CPU 的守卫；Drive API 自动启用失败时提供 3 态浏览器直达引导（`CREATE_GCP_PROJECT` / `ACCEPT_GCP_TOS` / `ENABLE_DRIVE_API`）；`doctor` 内置零子进程 `google-colab-cli >= 0.8.1` 版本门禁。
+3. **真正线上离线托管 + Pro 云端自毁 + 多账号硬隔离**：
+   - 提交后即可关闭本地窗口或关机；Pro 账号默认 `--self-destruct` 完片落盘 Drive 即云端无头自毁止费；支持通过 `locked_drive_prefixes` 将指定账号网盘严格隔离在 `colab/cloud-video-render/<job_id>/`。
 
 ## 快速使用
 
@@ -49,4 +47,11 @@
 
 # 7. 手动释放 Colab 运行时（Pro 开启 --self-destruct 时完成后自动释放）
 .\stop.ps1 --job <job_id>
+```
+
+## 创建桌面快捷方式
+
+```powershell
+# 同时在工具目录与 Windows 桌面生成零黑框快捷方式（带专属多尺寸图标）
+.\create-shortcut.ps1 -AlsoDesktop
 ```

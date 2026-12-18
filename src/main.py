@@ -16,7 +16,7 @@ TOOL_ROOT = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from colab_launcher import ColabLauncher, ColabLauncherError, normalize_gpu_option
+from colab_launcher import ColabLauncher, ColabLauncherError, detect_colab_cli_info, normalize_gpu_option
 from drive_client import (
     DriveClient,
     DriveClientError,
@@ -162,9 +162,16 @@ def select_account_cost_aware(
 
 def _is_gpu_unavailable_error(exc: ColabLauncherError) -> bool:
     """Return True only when GPU allocation failed due to quota/503/rate-limit/cooldown."""
-    if exc.code in ("RUNTIME_CONFLICT", "NEED_AUTH", "ACCOUNT_NOT_FOUND", "TOO_MANY_ASSIGNMENTS", "LOW_CCU_PROTECTION"):
+    if exc.code in (
+        "RUNTIME_CONFLICT",
+        "NEED_AUTH",
+        "ACCOUNT_NOT_FOUND",
+        "TOO_MANY_ASSIGNMENTS",
+        "LOW_CCU_PROTECTION",
+        "ACCOUNT_DENYLISTED",
+    ):
         return False
-    if exc.code in ("QUOTA_EXCEEDED", "NO_ELIGIBLE_ACCOUNT"):
+    if exc.code in ("QUOTA_EXCEEDED", "NO_ELIGIBLE_ACCOUNT", "NO_RUNTIMES", "GPU_INELIGIBLE"):
         return True
     details = exc.details if isinstance(exc.details, dict) else {}
     status_code = details.get("status_code")
@@ -199,6 +206,7 @@ def allocate_runtime_with_fallback(
     *,
     requested_gpu: str,
     upscale_mode: str,
+    lipsync_mode: str = "2d",
     explicit_account: Optional[str],
     default_account: str,
     low_ccu_threshold: float = 15.0,
@@ -206,11 +214,14 @@ def allocate_runtime_with_fallback(
     allow_cpu_fallback: bool = True,
     explicit_self_destruct: Optional[bool] = None,
     preferred_encoder: Optional[str] = None,
+    wait_timeout_sec: int = 0,
 ) -> Dict[str, Any]:
     """Allocate Colab runtime with 3-tier compute cascade: Free GPU -> Healthy Pro GPU -> Free CPU (libx264)."""
     norm_gpu = normalize_gpu_option(requested_gpu)
     upscale = str(upscale_mode or "none").strip().lower()
-    cpu_fallback_eligible = bool(allow_cpu_fallback and upscale == "none" and norm_gpu != "CPU")
+    lipsync = str(lipsync_mode or "2d").strip().lower()
+    needs_gpu_ai = (upscale != "none") or (lipsync != "2d")
+    cpu_fallback_eligible = bool(allow_cpu_fallback and not needs_gpu_ai and norm_gpu != "CPU")
 
     accounts_resp = launcher.list_accounts(refresh_usage=False)
     accounts = accounts_resp.get("accounts") or []
@@ -293,10 +304,12 @@ def allocate_runtime_with_fallback(
                     f"Free {norm_gpu} throttled/cooled down; escalated to Pro {norm_gpu} (auto self-destruct)."
                 )
                 attempts.append((str(acc["account"]), "pro", norm_gpu, "cvr-render", fb_pro))
-            if not attempts and not cpu_fallback_eligible and upscale != "none":
+            if not attempts and not cpu_fallback_eligible and needs_gpu_ai:
+                ai_desc = f"--upscale {upscale}" if upscale != "none" else f"--lipsync {lipsync}"
+                err_code = "GPU_UNAVAILABLE_FOR_UPSCALE" if upscale != "none" else "GPU_UNAVAILABLE_FOR_AI_ENHANCE"
                 raise ColabLauncherError(
-                    f"No GPU runtime available for --upscale {upscale} (all Free {norm_gpu} cooled down and no healthy Pro).",
-                    code="GPU_UNAVAILABLE_FOR_UPSCALE",
+                    f"No GPU runtime available for {ai_desc} (all Free {norm_gpu} cooled down and no healthy Pro).",
+                    code=err_code,
                 )
 
         if cpu_fallback_eligible:
@@ -320,13 +333,17 @@ def allocate_runtime_with_fallback(
     last_gpu_error: Optional[ColabLauncherError] = None
 
     for idx, (cand_acc, cand_tier, cand_hw, cand_session, fb_reason) in enumerate(attempts):
+        is_last = idx == len(attempts) - 1
+        call_kwargs: Dict[str, Any] = {
+            "account": cand_acc,
+            "gpu": (None if cand_hw == "CPU" else cand_hw),
+            "session_name": cand_session,
+            "force_replace": force_replace,
+        }
+        if wait_timeout_sec > 0 and cand_hw != "CPU" and (is_last or not cpu_fallback_eligible):
+            call_kwargs["wait_timeout_sec"] = int(wait_timeout_sec)
         try:
-            rt = launcher.ensure_runtime(
-                account=cand_acc,
-                gpu=(None if cand_hw == "CPU" else cand_hw),
-                session_name=cand_session,
-                force_replace=force_replace,
-            )
+            rt = launcher.ensure_runtime(**call_kwargs)
             return {
                 "account": cand_acc,
                 "tier": cand_tier,
@@ -341,6 +358,11 @@ def allocate_runtime_with_fallback(
                 "fallback_reason": fb_reason,
             }
         except ColabLauncherError as exc:
+            if exc.code == "ACCOUNT_DENYLISTED":
+                if explicit_account or is_last:
+                    raise
+                last_gpu_error = exc
+                continue
             if exc.code == "RUNTIME_CONFLICT":
                 if explicit_account:
                     raise
@@ -359,10 +381,12 @@ def allocate_runtime_with_fallback(
                 continue
             raise
 
-    if upscale != "none" and last_gpu_error is not None:
+    if needs_gpu_ai and last_gpu_error is not None:
+        ai_desc = f"--upscale {upscale}" if upscale != "none" else f"--lipsync {lipsync}"
+        err_code = "GPU_UNAVAILABLE_FOR_UPSCALE" if upscale != "none" else "GPU_UNAVAILABLE_FOR_AI_ENHANCE"
         raise ColabLauncherError(
-            f"GPU '{norm_gpu}' unavailable for --upscale {upscale} (CPU fallback disabled): {last_gpu_error}",
-            code="GPU_UNAVAILABLE_FOR_UPSCALE",
+            f"GPU '{norm_gpu}' unavailable for {ai_desc} (CPU fallback disabled): {last_gpu_error}",
+            code=err_code,
             details=last_gpu_error.details,
         )
     if last_gpu_error is not None:
@@ -411,6 +435,14 @@ def cmd_doctor(cfg: Dict[str, Any], account: str, *, init_drive_folder: bool = F
             ok = False
 
     bridge_dir = Path(cfg.get("colab_bridge_dir") or (TOOL_ROOT.parent / "colab-bridge")).resolve()
+    cli_info = detect_colab_cli_info(bridge_dir)
+    checks.append({
+        "name": "google_colab_cli",
+        "ok": not cli_info.get("colab_cli_outdated"),
+        "detail": cli_info,
+    })
+    if cli_info.get("colab_cli_outdated"):
+        ok = False
     try:
         launcher = ColabLauncher(bridge_dir)
         accs = launcher.list_accounts(refresh_usage=False)
@@ -430,7 +462,11 @@ def cmd_doctor(cfg: Dict[str, Any], account: str, *, init_drive_folder: bool = F
         has_drive = any("drive" in str(s) for s in scopes)
         creds = load_credentials_from_file(token_path, persist=False)
         preferred_pid = resolve_quota_project_for_account(cfg, account)
-        quota_pid = resolve_and_enable_drive_quota_project(creds, preferred_project_id=preferred_pid)
+        quota_pid = resolve_and_enable_drive_quota_project(
+            creds,
+            preferred_project_id=preferred_pid,
+            account=account,
+        )
         _persist_quota_project(account, quota_pid)
 
         drive = DriveClient(creds, quota_project_id=quota_pid, timeout=20.0)
@@ -454,6 +490,12 @@ def cmd_doctor(cfg: Dict[str, Any], account: str, *, init_drive_folder: bool = F
             "detail": drive_detail,
         })
         ok = ok and has_drive
+    except DriveClientError as exc:
+        err_entry: Dict[str, Any] = {"name": "google_drive_api", "ok": False, "detail": str(exc), "code": exc.code}
+        if exc.action_required:
+            err_entry["action_required"] = exc.action_required
+        checks.append(err_entry)
+        ok = False
     except Exception as exc:
         checks.append({"name": "google_drive_api", "ok": False, "detail": str(exc)})
         ok = False
@@ -505,9 +547,76 @@ def cmd_submit(
     force_replace: bool,
     explicit_self_destruct: Optional[bool],
     allow_cpu_fallback: bool = True,
+    wait_for_gpu_sec: int = 0,
+    launcher_override: Optional[ColabLauncher] = None,
 ) -> int:
+    job_record, drive, launcher = submit_job_detached(
+        cfg,
+        manifest=manifest,
+        explicit_account=explicit_account,
+        gpu=gpu,
+        upscale=upscale,
+        lipsync=lipsync,
+        reuse_bundle=reuse_bundle,
+        preferred_encoder=preferred_encoder,
+        force_replace=force_replace,
+        explicit_self_destruct=explicit_self_destruct,
+        allow_cpu_fallback=allow_cpu_fallback,
+        wait_for_gpu_sec=wait_for_gpu_sec,
+        launcher_override=launcher_override,
+    )
+    job_id = job_record["job_id"]
+    account = job_record["account"]
+    session_name = job_record["session_name"]
+    self_destruct = bool(job_record["self_destruct"])
+    status_file_id = job_record["status_file_id"]
+
+    if not wait:
+        print(json.dumps({
+            "ok": True,
+            "detached": True,
+            "offline_safe": True,
+            **job_record,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    last_msg = None
+    while True:
+        time.sleep(4.0)
+        st = drive.read_json(status_file_id)
+        msg = f"[{st.get('stage')}] {st.get('progress_pct')}% - {st.get('message')}"
+        if msg != last_msg:
+            print(msg, file=sys.stderr, flush=True)
+            last_msg = msg
+        if st.get("status") in ("completed", "failed"):
+            job_record["status"] = st.get("status")
+            job_record["remote_status"] = st
+            job_record["updated_at"] = utc_now_iso()
+            atomic_write_json(_job_file(job_id), job_record)
+            if auto_stop and not self_destruct:
+                launcher.stop_runtime(account=account, session_name=session_name)
+            print(json.dumps({"ok": st.get("status") == "completed", "job": job_record}, ensure_ascii=False, indent=2))
+            return 0 if st.get("status") == "completed" else 1
+
+
+def submit_job_detached(
+    cfg: Dict[str, Any],
+    *,
+    manifest: str,
+    explicit_account: Optional[str],
+    gpu: str,
+    upscale: str,
+    lipsync: str,
+    reuse_bundle: Optional[str],
+    preferred_encoder: Optional[str],
+    force_replace: bool,
+    explicit_self_destruct: Optional[bool],
+    allow_cpu_fallback: bool = True,
+    wait_for_gpu_sec: int = 0,
+    launcher_override: Optional[ColabLauncher] = None,
+) -> Tuple[Dict[str, Any], DriveClient, ColabLauncher]:
     bridge_dir = Path(cfg.get("colab_bridge_dir") or (TOOL_ROOT.parent / "colab-bridge")).resolve()
-    launcher = ColabLauncher(bridge_dir)
+    launcher = launcher_override or ColabLauncher(bridge_dir)
     default_account = cfg.get("default_colab_account") or "default"
     low_ccu_threshold = float(cfg.get("pro_low_ccu_threshold") or 15.0)
 
@@ -516,6 +625,7 @@ def cmd_submit(
         launcher,
         requested_gpu=gpu,
         upscale_mode=upscale,
+        lipsync_mode=lipsync,
         explicit_account=explicit_account,
         default_account=default_account,
         low_ccu_threshold=low_ccu_threshold,
@@ -523,6 +633,7 @@ def cmd_submit(
         allow_cpu_fallback=allow_cpu_fallback,
         explicit_self_destruct=explicit_self_destruct,
         preferred_encoder=preferred_encoder,
+        wait_timeout_sec=int(wait_for_gpu_sec or 0),
     )
     account = alloc["account"]
     tier = alloc["tier"]
@@ -536,7 +647,11 @@ def cmd_submit(
     token_path = _token_path_for_account(cfg, account)
     creds = load_credentials_from_file(token_path, persist=False)
     preferred_pid = resolve_quota_project_for_account(cfg, account)
-    quota_pid = resolve_and_enable_drive_quota_project(creds, preferred_project_id=preferred_pid)
+    quota_pid = resolve_and_enable_drive_quota_project(
+        creds,
+        preferred_project_id=preferred_pid,
+        account=account,
+    )
     _persist_quota_project(account, quota_pid)
 
     drive = DriveClient(creds, quota_project_id=quota_pid, timeout=90.0)
@@ -658,33 +773,7 @@ def cmd_submit(
         "updated_at": utc_now_iso(),
     }
     atomic_write_json(_job_file(job_id), job_record)
-
-    if not wait:
-        print(json.dumps({
-            "ok": True,
-            "detached": True,
-            "offline_safe": True,
-            **job_record,
-        }, ensure_ascii=False, indent=2))
-        return 0
-
-    last_msg = None
-    while True:
-        time.sleep(4.0)
-        st = drive.read_json(status_file_id)
-        msg = f"[{st.get('stage')}] {st.get('progress_pct')}% - {st.get('message')}"
-        if msg != last_msg:
-            print(msg, file=sys.stderr, flush=True)
-            last_msg = msg
-        if st.get("status") in ("completed", "failed"):
-            job_record["status"] = st.get("status")
-            job_record["remote_status"] = st
-            job_record["updated_at"] = utc_now_iso()
-            atomic_write_json(_job_file(job_id), job_record)
-            if auto_stop and not self_destruct:
-                launcher.stop_runtime(account=account, session_name=session_name)
-            print(json.dumps({"ok": st.get("status") == "completed", "job": job_record}, ensure_ascii=False, indent=2))
-            return 0 if st.get("status") == "completed" else 1
+    return job_record, drive, launcher
 
 
 def cmd_status(cfg: Dict[str, Any], job_id: str) -> int:
@@ -804,6 +893,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sub.add_argument("--auto-stop", action="store_true", help="Stop Colab runtime automatically after --wait finishes")
     p_sub.add_argument("--force-replace", action="store_true", help="Allow stopping conflicting foreign active runtime on target account")
     p_sub.add_argument("--no-cpu-fallback", action="store_true", help="Disable automatic fallback to Free CPU when GPU returns 503/quota error")
+    p_sub.add_argument("--wait-for-gpu", type=int, default=0, help="0-CCU low-frequency GPU queue wait timeout in seconds (e.g. 300)")
     sd_group = p_sub.add_mutually_exclusive_group()
     sd_group.add_argument("--self-destruct", dest="self_destruct", action="store_const", const=True, default=None, help="Force remote runtime unassign after Drive upload")
     sd_group.add_argument("--no-self-destruct", dest="self_destruct", action="store_const", const=False, help="Keep runtime alive after render completes")
@@ -821,6 +911,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_stop.add_argument("--account", default=default_account)
 
     sub.add_parser("jobs", help="List submitted cloud render jobs")
+
+    p_gui = sub.add_parser("gui", help="Launch standalone Cloud Video Render desktop GUI & system tray")
+    p_gui.add_argument("--port", type=int, default=0, help="Override listen port (default 18815)")
+    p_gui.add_argument("--no-browser", action="store_true", help="Start server without opening Edge/Chrome app window")
+    p_gui.add_argument("--no-tray", action="store_true", help="Disable system tray icon loop")
 
     args = parser.parse_args(argv)
     try:
@@ -845,6 +940,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 force_replace=args.force_replace,
                 explicit_self_destruct=args.self_destruct,
                 allow_cpu_fallback=not args.no_cpu_fallback,
+                wait_for_gpu_sec=args.wait_for_gpu,
             )
         if args.command == "status":
             return cmd_status(cfg, args.job)
@@ -854,6 +950,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_stop(cfg, args.job, args.account)
         if args.command == "jobs":
             return cmd_jobs()
+        if args.command == "gui":
+            from gui_server import run_gui_entry
+
+            return run_gui_entry(
+                port=args.port,
+                no_browser=args.no_browser,
+                no_tray=args.no_tray,
+            )
         return 1
     except (DriveClientError, GeminiAssetsError, ColabLauncherError, PackagerError, FileNotFoundError) as exc:
         err_out = {

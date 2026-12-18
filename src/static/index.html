@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cloud Video Render Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">CVR</div>
+      <div>
+        <h1>Cloud Video Render Studio <span class="ver-pill">v2.0.0</span></h1>
+        <p class="subtitle">便携分镜清单 · Colab 离线脱钩渲染 · Google Drive 持久化</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="cliVerBadge" class="pill pill-slate">colab-cli 检测中…</span>
+      <button id="btnAccounts" class="btn btn-ghost" type="button">账号与网盘体检</button>
+      <button id="btnStopAllGpu" class="btn btn-danger-soft" type="button">释放全部云端 GPU</button>
+    </div>
+  </header>
+
+  <div id="restartBanner" class="banner banner-warn hidden">
+    <span>检测到后台或前端代码已更新，当前运行的是旧版本进程，建议退出托盘后重新打开 `run-gui.vbs`。</span>
+  </div>
+  <div id="cliOutdatedBanner" class="banner banner-warn hidden">
+    <span id="cliOutdatedText">google-colab-cli 版本低于 0.8.1，请先升级以避免 403 拦截。</span>
+  </div>
+  <div id="driveGuideBanner" class="banner banner-info hidden">
+    <div class="banner-body">
+      <strong id="driveGuideTitle">Google Drive 授权引导</strong>
+      <span id="driveGuideMsg"></span>
+    </div>
+    <div class="banner-actions">
+      <a id="driveGuideLink" class="btn btn-primary btn-sm" href="#" target="_blank" rel="noopener">打开浏览器处理</a>
+      <button id="btnDriveRecheck" class="btn btn-ghost btn-sm" type="button">重新检测</button>
+    </div>
+  </div>
+
+  <main class="workspace">
+    <!-- Left Column: Render Configuration -->
+    <section class="panel config-panel">
+      <div class="panel-head">
+        <h2>1. 分镜清单与傻瓜渲染预设</h2>
+        <span id="dirtyBadge" class="pill pill-amber hidden">编辑中（已锁定防轮询覆盖）</span>
+      </div>
+
+      <div class="field-group">
+        <label for="manifestInput">分镜清单 (`manifest.json`)</label>
+        <div class="input-row">
+          <input id="manifestInput" type="text" placeholder="请选择或输入本地 manifest.json 路径" />
+          <button id="btnPickManifest" class="btn btn-ghost" type="button">浏览…</button>
+        </div>
+        <div class="quick-links">
+          <button id="btnInitMini" class="btn-link" type="button">生成 V14 冒烟清单 (--mini)</button>
+          <button id="btnInitFull" class="btn-link" type="button">生成 V14 完整 17 段清单</button>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label>选择渲染场景（一键最优预设）</label>
+        <div id="presetCards" class="preset-grid"></div>
+      </div>
+
+      <div id="summaryBar" class="summary-bar"></div>
+
+      <details class="advanced-box">
+        <summary>专业参数与高级控制（默认无需修改）</summary>
+        <div class="adv-grid">
+          <label>
+            算力与存储账号（留空走 cost_aware 自动路由）
+            <select id="accountSelect">
+              <option value="">自动路由 (cost_aware)</option>
+            </select>
+          </label>
+          <label>
+            目标硬件
+            <select id="gpuSelect">
+              <option value="T4">T4（Free 优先 / 均衡）</option>
+              <option value="L4">L4（Pro 高速 / 超分推荐）</option>
+              <option value="CPU">CPU（0 配额 / libx264）</option>
+              <option value="A100">A100（Pro 重型）</option>
+            </select>
+          </label>
+          <label>
+            AI 画面超分
+            <select id="upscaleSelect">
+              <option value="none">关闭（标准快速合成）</option>
+              <option value="realesrgan">Real-ESRGAN 动漫 6B（仅 GPU）</option>
+            </select>
+          </label>
+          <label>
+            口型驱动引擎
+            <select id="lipsyncSelect">
+              <option value="2d">V14 2D 锚点口型（快速稳定）</option>
+              <option value="wav2lip">Wav2Lip 神经口型（仅 GPU，人脸&lt;60%回退2D）</option>
+            </select>
+          </label>
+          <label>
+            0-CCU 排卡等待秒数（无卡时低频排队）
+            <input id="waitGpuInput" type="number" min="0" max="1800" step="30" value="0" />
+          </label>
+          <label>
+            复用 Drive 素材包 ID（可选）
+            <input id="reuseBundleInput" type="text" placeholder="留空则打包上传最新素材" />
+          </label>
+          <label>
+            首选编码器（可选）
+            <input id="encoderInput" type="text" placeholder="自动探测 (h264_nvenc / libx264)" />
+          </label>
+          <label>
+            完片云端自毁策略
+            <select id="selfDestructSelect">
+              <option value="auto">默认（Pro 自动自毁 / Free 保留）</option>
+              <option value="true">强制完片后云端自毁</option>
+              <option value="false">保留实例（不自毁）</option>
+            </select>
+          </label>
+          <label class="checkbox-row">
+            <input id="cpuFallbackChk" type="checkbox" checked />
+            <span>无超分/无 Wav2Lip 时允许 Free T4 503 自动降级 Free CPU</span>
+          </label>
+        </div>
+      </details>
+
+      <div class="submit-row">
+        <button id="btnSubmit" class="btn btn-primary btn-lg" type="button">提交离线云端渲染</button>
+        <span class="submit-tip">提交后即可关闭窗口或关机，成片自动回传 Google Drive</span>
+      </div>
+    </section>
+
+    <!-- Right Column: Offline Jobs & Logs -->
+    <section class="panel monitor-panel">
+      <div class="panel-head">
+        <h2>2. Google Drive 离线任务追踪</h2>
+        <button id="btnRefreshJobs" class="btn btn-ghost btn-sm" type="button">刷新列表</button>
+      </div>
+      <div id="jobsList" class="jobs-list"></div>
+
+      <div class="panel-head log-head">
+        <h2>运行日志</h2>
+        <div class="log-controls">
+          <button id="btnLogMode" class="btn btn-ghost btn-xs" type="button">当前：大白话</button>
+          <button id="btnPauseScroll" class="btn btn-ghost btn-xs" type="button">自动滚底：开</button>
+          <button id="btnCopyLogs" class="btn btn-ghost btn-xs" type="button">复制全部日志</button>
+        </div>
+      </div>
+      <div id="logBox" class="log-box" role="log" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <!-- Accounts & Drive Drawer Modal -->
+  <div id="accountsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>Google 账号与 Drive 权限体检</h3>
+        <button id="btnCloseAccounts" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div id="accountsTable" class="accounts-list"></div>
+      <div class="oauth-box">
+        <h4>绑定新 Google Colab 账号</h4>
+        <div class="input-row">
+          <input id="loginHintInput" type="text" placeholder="账号别名（可选，如 free2）" />
+          <button id="btnLoginStart" class="btn btn-primary btn-sm" type="button">1. 打开浏览器授权</button>
+        </div>
+        <div id="loginFinishRow" class="input-row hidden" style="margin-top: 8px;">
+          <input id="loginCodeInput" type="text" placeholder="2. 粘贴浏览器回调链接或授权码" />
+          <button id="btnLoginFinish" class="btn btn-primary btn-sm" type="button">完成绑定</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Conflict Confirm Modal (default focus on Cancel) -->
+  <div id="confirmModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="confirmTitle">检测到并行任务 / 会话冲突</h3>
+      </div>
+      <p id="confirmMsg" class="confirm-msg"></p>
+      <div class="modal-actions">
+        <button id="btnConfirmCancel" class="btn btn-primary" type="button">取消（保留原任务）</button>
+        <button id="btnConfirmProceed" class="btn btn-danger-soft" type="button">确认继续</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

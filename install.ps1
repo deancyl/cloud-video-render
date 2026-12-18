@@ -48,7 +48,7 @@ try {
 
     $prevErr = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & $VenvPy -c "import google.auth, requests, numpy, PIL, cv2" 2>&1 | Out-Null
+    & $VenvPy -c "import google.auth, requests, numpy, PIL, cv2, fastapi, uvicorn, pystray" 2>&1 | Out-Null
     $depsOk = ($LASTEXITCODE -eq 0)
     $ErrorActionPreference = $prevErr
     if (-not $depsOk) {

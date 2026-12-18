@@ -1,8 +1,8 @@
 {
   "name": "cloud-video-render",
   "displayName": "Cloud Video Render",
-  "description": "Orchestrate offline multi-account cloud video rendering from a portable manifest via /gemini-web (optional AI keyframes/I2V clips), Google Colab GPU/CPU (3-tier Free T4 -> Pro -> Free CPU fallback, headless self-destruct, h264_nvenc/libx264), and isolated Google Drive persistence with dynamic eta_sec tracking.",
-  "version": "1.2.0",
+  "description": "Orchestrate offline multi-account cloud video rendering from a portable manifest via /gemini-web (optional AI keyframes/I2V clips), Google Colab GPU/CPU (persistent NDJSON bridge, 3-tier fallback, 0-CCU queue, headless self-destruct), Google Drive persistence with 3-state guidance, and standalone desktop Studio GUI + tray.",
+  "version": "2.0.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "检查 cloud-video-render 云端渲染环境、Colab 与 Google Drive 连通状态",

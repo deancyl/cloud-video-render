@@ -316,7 +316,7 @@ class TestPluginBundleContract(unittest.TestCase):
         meta = json.loads(plugin_path.read_text(encoding="utf-8-sig"))
         self.assertEqual(meta.get("name"), "cloud-video-render")
         self.assertEqual(meta.get("displayName"), "Cloud Video Render")
-        self.assertEqual(meta.get("version"), "1.2.0")
+        self.assertEqual(meta.get("version"), "2.0.0")
         self.assertEqual(meta.get("logo"), "assets/logo.svg")
         self.assertTrue(set(meta.keys()).issubset(self.ALLOWED_PLUGIN_KEYS))
         prompts = meta.get("suggestedPrompts")
@@ -641,6 +641,144 @@ class TestV12ResilienceAndEta(unittest.TestCase):
         worker_bootstrap.configure_quiet_third_party_loggers()
         for name in ("urllib3", "requests", "PIL", "googleapiclient", "google.auth.transport"):
             self.assertGreaterEqual(logging.getLogger(name).level, logging.WARNING)
+
+
+class TestV20KernelAndDesktopStudio(unittest.TestCase):
+    def test_transport_error_detection_and_colab_cli_version_probe(self) -> None:
+        import colab_launcher
+
+        self.assertTrue(colab_launcher.is_transport_error("SSLEOFError: EOF occurred in violation of protocol"))
+        self.assertTrue(colab_launcher.is_transport_error("ProxyError: remote end closed connection"))
+        self.assertFalse(colab_launcher.is_transport_error("HTTP 412 Too many assignments"))
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / ".venv" / "Lib" / "site-packages" / "google_colab_cli-0.7.9.dist-info"
+            sp.mkdir(parents=True)
+            info_old = colab_launcher.detect_colab_cli_info(Path(td))
+            self.assertEqual(info_old["colab_cli_version"], "0.7.9")
+            self.assertTrue(info_old["colab_cli_outdated"])
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / ".venv" / "Lib" / "site-packages" / "google_colab_cli-0.8.2.dist-info"
+            sp.mkdir(parents=True)
+            info_ok = colab_launcher.detect_colab_cli_info(Path(td))
+            self.assertEqual(info_ok["colab_cli_version"], "0.8.2")
+            self.assertFalse(info_ok["colab_cli_outdated"])
+
+    def test_wav2lip_blocks_cpu_fallback_and_passes_wait_timeout(self) -> None:
+        import colab_launcher
+        import main as cli_main
+
+        launcher = MagicMock()
+        launcher.list_accounts.return_value = {
+            "accounts": [{"account": "free_user", "tier": "free", "ccu_balance": 0.0, "cooldowns": {}}]
+        }
+        seen_kwargs = []
+
+        def _fail_503(**kwargs):
+            seen_kwargs.append(kwargs)
+            raise colab_launcher.ColabLauncherError("NO_RUNTIMES", code="NO_RUNTIMES")
+
+        launcher.ensure_runtime.side_effect = _fail_503
+        with self.assertRaises(colab_launcher.ColabLauncherError) as ctx:
+            cli_main.allocate_runtime_with_fallback(
+                launcher,
+                requested_gpu="T4",
+                upscale_mode="none",
+                lipsync_mode="wav2lip",
+                explicit_account=None,
+                default_account="free_user",
+                allow_cpu_fallback=True,
+                wait_timeout_sec=300,
+            )
+        self.assertEqual(ctx.exception.code, "GPU_UNAVAILABLE_FOR_AI_ENHANCE")
+        self.assertEqual(len(seen_kwargs), 1)
+        self.assertEqual(seen_kwargs[0].get("wait_timeout_sec"), 300)
+
+    def test_drive_preflight_three_state_guidance(self) -> None:
+        creds = MagicMock()
+        creds.valid = True
+        creds.token = "tok-1"
+        creds.refresh_token = "ref-1"
+
+        # 1. No active project -> CREATE_GCP_PROJECT
+        r_empty = MagicMock(status_code=200)
+        r_empty.json.return_value = {"projects": []}
+        with patch("drive_client.requests.get", return_value=r_empty):
+            with self.assertRaises(drive_client.DriveClientError) as ctx1:
+                drive_client.resolve_and_enable_drive_quota_project(creds, account="free_u")
+            self.assertEqual(ctx1.exception.code, "CREATE_GCP_PROJECT")
+            self.assertEqual(ctx1.exception.action_required["code"], "CREATE_GCP_PROJECT")
+
+        # 2. TOS not accepted -> ACCEPT_GCP_TOS
+        r_disabled = MagicMock(status_code=200)
+        r_disabled.json.return_value = {"state": "DISABLED"}
+        r_tos = MagicMock(status_code=403, text="UREQ_TOS_NOT_ACCEPTED terms/universal")
+        with patch("drive_client.requests.get", return_value=r_disabled), \
+             patch("drive_client.requests.post", return_value=r_tos):
+            with self.assertRaises(drive_client.DriveClientError) as ctx2:
+                drive_client.resolve_and_enable_drive_quota_project(creds, preferred_project_id="proj-1", account="pro_u")
+            self.assertEqual(ctx2.exception.code, "ACCEPT_GCP_TOS")
+            self.assertIn("terms/universal", ctx2.exception.action_required["url"])
+
+    def test_desktop_shell_build_id_run_gui_vbs_ascii_and_fastapi_routes(self) -> None:
+        from fastapi.testclient import TestClient
+        import desktop_shell
+        import gui_server
+
+        # Pure ASCII no-BOM check on run-gui.vbs
+        vbs_path = TOOL_ROOT / "run-gui.vbs"
+        self.assertTrue(vbs_path.exists())
+        vbs_bytes = vbs_path.read_bytes()
+        self.assertFalse(vbs_bytes.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(all(b < 128 for b in vbs_bytes), "run-gui.vbs must be pure ASCII")
+
+        # compute_disk_build_id watches .js as well as .py
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            js_f = root / "app.js"
+            js_f.write_text("console.log(1);", encoding="utf-8")
+            b1 = desktop_shell.compute_disk_build_id(root)
+            js_f.write_text("console.log(12345);", encoding="utf-8")
+            b2 = desktop_shell.compute_disk_build_id(root)
+            self.assertNotEqual(b1, b2)
+
+        # FastAPI studio routes contract
+        fake_launcher = MagicMock()
+        fake_launcher.list_accounts.return_value = {
+            "accounts": [
+                {"account": "free_user", "tier": "free", "ccu_balance": 0.0},
+                {"account": "pro_user", "tier": "pro", "ccu_balance": 199.5},
+            ]
+        }
+        fake_launcher.list_runtimes.return_value = {"runtimes": []}
+        fake_launcher.stop_all_runtimes.return_value = {"ok": True, "accounts": []}
+
+        with patch("main.load_tool_config", return_value={"locked_drive_prefixes": {"pro_user": ["colab", "cloud-video-render"]}}):
+            app = gui_server.create_app(launcher_override=fake_launcher)
+        client = TestClient(app)
+
+        h = client.get("/api/health")
+        self.assertEqual(h.status_code, 200)
+        self.assertEqual(h.json()["app"], "cloud-video-render")
+        self.assertIn("buildStale", h.json())
+
+        with patch("main.load_tool_config", return_value={"locked_drive_prefixes": {"pro_user": ["colab", "cloud-video-render"]}}):
+            boot = client.get("/api/bootstrap")
+        self.assertEqual(boot.status_code, 200)
+        bdata = boot.json()
+        self.assertEqual(len(bdata["presets"]), 3)
+        self.assertEqual(len(bdata["accounts"]), 2)
+        deancyl_acc = next(a for a in bdata["accounts"] if a["account"] == "pro_user")
+        self.assertEqual(deancyl_acc["drive_root_path"], "colab/cloud-video-render")
+
+        stop_r = client.post("/api/runtimes/stop-all")
+        self.assertEqual(stop_r.status_code, 200)
+        self.assertTrue(stop_r.json()["ok"])
+
+        logs_r = client.get("/api/logs?since=0")
+        self.assertEqual(logs_r.status_code, 200)
+        self.assertGreaterEqual(logs_r.json()["last_seq"], 1)
 
 
 if __name__ == "__main__":

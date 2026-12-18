@@ -1,11 +1,39 @@
-"""Subprocess isolation launcher that drives `colab-bridge` via its own .venv."""
+"""Subprocess-isolated launcher driving `colab-bridge` via a persistent NDJSON worker pool."""
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import json
+import os
+import queue
+import re
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+MIN_COLAB_CLI_VERSION = (0, 8, 1)
+
+_TRANSPORT_ERROR_TOKENS = (
+    "ssl",
+    "eof occurred in violation of protocol",
+    "remote end closed connection",
+    "connection aborted",
+    "connection reset",
+    "connectionerror",
+    "proxyerror",
+    "readtimeout",
+    "read timed out",
+    "connecttimeout",
+    "winerror 10054",
+    "connection was lost",
+    "broken pipe",
+    "worker exited",
+)
 
 
 class ColabLauncherError(RuntimeError):
@@ -25,71 +53,140 @@ def normalize_gpu_option(gpu: Optional[str]) -> str:
     return cleaned
 
 
-_BRIDGE_RPC_SCRIPT = r"""
-import json, sys
-from pathlib import Path
+def is_transport_error(err_text: Any) -> bool:
+    """Detect broken TLS/socket/proxy/pipe transport errors where persistent worker should be recycled."""
+    low = str(err_text or "").lower()
+    if "412" in low or "too many assignments" in low:
+        return False
+    return any(tok in low for tok in _TRANSPORT_ERROR_TOKENS)
 
-req = json.loads(sys.stdin.read())
-bridge_dir = Path(req["bridge_dir"]).resolve()
-sys.path.insert(0, str(bridge_dir / "src"))
 
-from storage import BridgePaths
-from mcp_server import build_service
+def _parse_ver_tuple(ver: str) -> Tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))[:3]]
+    return tuple(nums) if nums else (0, 0, 0)
 
-svc = build_service(BridgePaths(bridge_dir))
-action = req["action"]
-params = req.get("params") or {}
 
-try:
-    if action == "list_accounts":
-        res = svc.list_accounts(refresh_usage=bool(params.get("refresh_usage", False)))
-    elif action == "list_runtimes":
-        res = svc.sync_and_list_runtimes(account=params.get("account"), sync_remote=bool(params.get("sync_remote", True)))
-    elif action == "create_runtime":
-        res = svc.create_runtime(
-            account=params.get("account"),
-            session_name=params.get("session_name"),
-            gpu=params.get("gpu"),
-            tpu=params.get("tpu"),
-            high_mem=bool(params.get("high_mem", False)),
-            auto_failover=bool(params.get("auto_failover", False)),
-        )
-    elif action == "stop_runtime":
-        res = svc.stop_runtime(
-            account=params["account"],
-            session_name=params.get("session_name"),
-            endpoint=params.get("endpoint"),
-            stop_all_for_account=bool(params.get("stop_all_for_account", False)),
-        )
-    elif action == "upload_file":
-        res = svc.upload_file(
-            account=params["account"],
-            local_path=params["local_path"],
-            remote_path=params.get("remote_path"),
-            session_name=params.get("session_name"),
-        )
-    elif action == "exec_code":
-        res = svc.exec_code(
-            params["code"],
-            account=params.get("account"),
-            session_name=params.get("session_name"),
-            gpu=params.get("gpu"),
-            auto_create=bool(params.get("auto_create", False)),
-            timeout_sec=params.get("timeout_sec"),
-        )
-    else:
-        raise ValueError(f"Unknown RPC action: {action}")
-    print(json.dumps({"ok": True, "result": res}, ensure_ascii=False))
-except Exception as exc:
-    code = getattr(exc, "code", "COLAB_BRIDGE_ERROR")
-    details = getattr(exc, "details", {})
-    print(json.dumps({"ok": False, "error": {"code": code, "message": str(exc), "details": details}}, ensure_ascii=False))
-    sys.exit(2)
-"""
+def detect_colab_cli_info(bridge_dir: Path | str) -> Dict[str, Any]:
+    """Zero-subprocess inspection of installed google-colab-cli version in colab-bridge/.venv."""
+    bdir = Path(bridge_dir).resolve()
+    ver = ""
+    site_candidates = [
+        bdir / ".venv" / "Lib" / "site-packages",
+        *list((bdir / ".venv" / "lib").glob("python*/site-packages")),
+    ]
+    for sp in site_candidates:
+        if not sp.is_dir():
+            continue
+        for d in sorted(sp.glob("google_colab_cli-*.dist-info"), reverse=True):
+            m = re.search(r"google_colab_cli-([0-9][0-9A-Za-z._-]*)\.dist-info$", d.name)
+            if m:
+                ver = m.group(1)
+                break
+        if ver:
+            break
+    outdated = bool(ver and _parse_ver_tuple(ver) < MIN_COLAB_CLI_VERSION)
+    return {
+        "colab_cli_version": ver or "unknown",
+        "colab_cli_min_version": "0.8.1",
+        "colab_cli_outdated": outdated,
+    }
+
+
+def _decode_bytes(raw: bytes) -> str:
+    for enc in ("utf-8", "gbk", "cp936", "latin1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+class _PersistentBridgeWorker:
+    """Single long-lived `bridge_worker_cli.py --serve` subprocess communicating via NDJSON."""
+
+    def __init__(self, python_exe: Path, worker_cli: Path) -> None:
+        self._closed = False
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        self._proc = subprocess.Popen([str(python_exe), str(worker_cli), "--serve"], **kwargs)
+        self._resp_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._reader = threading.Thread(target=self._read_loop, name="cvr-bridge-reader", daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        stdout = self._proc.stdout
+        if stdout is None:
+            self._resp_q.put(None)
+            return
+        try:
+            for raw in stdout:
+                line = _decode_bytes(raw).strip()
+                if line:
+                    self._resp_q.put(line)
+        except Exception:
+            pass
+        finally:
+            self._resp_q.put(None)
+
+    def is_alive(self) -> bool:
+        return not self._closed and self._proc.poll() is None
+
+    def call(self, payload: Dict[str, Any], timeout: float = 180.0) -> Dict[str, Any]:
+        if not self.is_alive() or self._proc.stdin is None:
+            raise RuntimeError("Persistent bridge worker exited unexpectedly.")
+        line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            self._proc.stdin.write(line)
+            self._proc.stdin.flush()
+        except OSError as exc:
+            self.close()
+            raise RuntimeError(f"Broken pipe writing to bridge worker: {exc}") from exc
+
+        try:
+            resp_line = self._resp_q.get(timeout=timeout)
+        except queue.Empty as exc:
+            self.close()
+            raise RuntimeError(f"ReadTimeout waiting for bridge worker ({timeout:.0f}s)") from exc
+
+        if resp_line is None:
+            self.close()
+            raise RuntimeError("Bridge worker exited before returning a response.")
+        try:
+            parsed = json.loads(resp_line)
+        except json.JSONDecodeError as exc:
+            self.close()
+            raise RuntimeError(f"Malformed NDJSON from bridge worker: {resp_line[:200]}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Unexpected non-dict NDJSON response from bridge worker.")
+        return parsed
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            if self._proc.stdin and not self._proc.stdin.closed:
+                self._proc.stdin.write(b'{"action":"shutdown"}\n')
+                self._proc.stdin.flush()
+                self._proc.stdin.close()
+        with contextlib.suppress(Exception):
+            self._proc.wait(timeout=1.5)
+        if self._proc.poll() is None:
+            with contextlib.suppress(Exception):
+                self._proc.terminate()
+                self._proc.wait(timeout=1.5)
+        if self._proc.poll() is None:
+            with contextlib.suppress(Exception):
+                self._proc.kill()
 
 
 class ColabLauncher:
-    """Isolated client invoking colab-bridge inside its dedicated .venv."""
+    """Isolated client invoking colab-bridge via a persistent NDJSON worker in its dedicated .venv."""
 
     def __init__(self, colab_bridge_dir: Path | str) -> None:
         self.bridge_dir = Path(colab_bridge_dir).resolve()
@@ -103,40 +200,89 @@ class ColabLauncher:
                 f"colab-bridge virtual environment Python not found: {self.venv_python}",
                 code="COLAB_VENV_MISSING",
             )
+        self._worker_cli = Path(__file__).resolve().parent / "bridge_worker_cli.py"
+        self._lock = threading.RLock()
+        self._worker: Optional[_PersistentBridgeWorker] = None
+        atexit.register(self.close)
+
+    def close(self) -> None:
+        with self._lock:
+            w = self._worker
+            self._worker = None
+        if w is not None:
+            w.close()
+
+    def _ensure_worker_unlocked(self) -> _PersistentBridgeWorker:
+        if self._worker is None or not self._worker.is_alive():
+            if self._worker is not None:
+                self._worker.close()
+            self._worker = _PersistentBridgeWorker(self.venv_python, self._worker_cli)
+        return self._worker
 
     def _call_bridge(self, action: str, params: Optional[Dict[str, Any]] = None, timeout: float = 180.0) -> Dict[str, Any]:
-        payload = json.dumps({"bridge_dir": str(self.bridge_dir), "action": action, "params": params or {}}, ensure_ascii=False)
-        proc = subprocess.run(
-            [str(self.venv_python), "-c", _BRIDGE_RPC_SCRIPT],
-            input=payload.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-        )
-        stdout = proc.stdout.decode("utf-8", errors="replace").strip()
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-
-        parsed: Optional[Dict[str, Any]] = None
-        for line in reversed(stdout.splitlines()):
-            line_s = line.strip()
-            if line_s.startswith("{") and line_s.endswith("}"):
+        payload = {"bridge_dir": str(self.bridge_dir), "action": action, "params": params or {}}
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            with self._lock:
+                worker = self._ensure_worker_unlocked()
                 try:
-                    parsed = json.loads(line_s)
-                    break
-                except json.JSONDecodeError:
-                    continue
+                    parsed = worker.call(payload, timeout=timeout)
+                except Exception as exc:
+                    worker.close()
+                    self._worker = None
+                    last_exc = exc
+                    if attempt == 0 and is_transport_error(exc):
+                        continue
+                    raise ColabLauncherError(str(exc), code="COLAB_RPC_TRANSPORT_ERROR") from exc
 
-        if proc.returncode != 0 or not parsed or not parsed.get("ok"):
-            err = (parsed or {}).get("error") if isinstance(parsed, dict) else {}
-            msg = (err or {}).get("message") or stderr or stdout or f"colab-bridge RPC {action} failed (rc={proc.returncode})"
-            code = (err or {}).get("code") or "COLAB_RPC_FAILED"
-            raise ColabLauncherError(str(msg), code=str(code), details=(err or {}).get("details") or {})
-        return parsed["result"]
+            if parsed.get("ok"):
+                return parsed["result"]
+
+            err = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
+            msg = str(err.get("message") or f"colab-bridge RPC {action} failed")
+            code = str(err.get("code") or "COLAB_RPC_FAILED")
+            details = err.get("details") if isinstance(err.get("details"), dict) else {}
+
+            if attempt == 0 and is_transport_error(msg):
+                self.close()
+                time.sleep(0.4)
+                continue
+            raise ColabLauncherError(msg, code=code, details=details)
+
+        raise ColabLauncherError(str(last_exc or "colab-bridge RPC failed"), code="COLAB_RPC_FAILED")
+
+    def detect_cli_info(self) -> Dict[str, Any]:
+        return detect_colab_cli_info(self.bridge_dir)
 
     def list_accounts(self, refresh_usage: bool = False) -> Dict[str, Any]:
         return self._call_bridge("list_accounts", {"refresh_usage": refresh_usage})
 
+    def login_start(self, *, account_hint: Optional[str] = None, label: Optional[str] = None, open_browser: bool = True) -> Dict[str, Any]:
+        return self._call_bridge(
+            "login_start",
+            {"account_hint": account_hint, "label": label, "open_browser": open_browser},
+            timeout=60.0,
+        )
+
+    def login_finish(self, *, flow_id: str, code: str, account: Optional[str] = None, label: Optional[str] = None) -> Dict[str, Any]:
+        return self._call_bridge(
+            "login_finish",
+            {"flow_id": flow_id, "code": code, "account": account, "label": label},
+            timeout=60.0,
+        )
+
+    def remove_account(self, account: str) -> Dict[str, Any]:
+        return self._call_bridge("remove_account", {"account": account}, timeout=45.0)
+
     def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
         return self._call_bridge("list_runtimes", {"account": account, "sync_remote": sync_remote})
+
+    def drive_preflight(self, *, account: str, preferred_project_id: str = "", auto_enable: bool = True) -> Dict[str, Any]:
+        return self._call_bridge(
+            "drive_preflight",
+            {"account": account, "preferred_project_id": preferred_project_id, "auto_enable": auto_enable},
+            timeout=60.0,
+        )
 
     def ensure_runtime(
         self,
@@ -145,6 +291,8 @@ class ColabLauncher:
         gpu: Optional[str] = "T4",
         session_name: str = "cvr-render",
         force_replace: bool = False,
+        wait_timeout_sec: int = 0,
+        adopt_existing: bool = True,
     ) -> Dict[str, Any]:
         """Reuse matching cvr-* runtime or refuse to disturb foreign active runtimes unless forced."""
         target_hw = normalize_gpu_option(gpu)
@@ -185,21 +333,35 @@ class ColabLauncher:
                     },
                 )
 
-        created = self._call_bridge(
-            "create_runtime",
-            {
-                "account": account,
-                "session_name": session_name,
-                "gpu": None if target_hw == "CPU" else target_hw,
-                "auto_failover": False,
-            },
-            timeout=240.0,
-        )
+        rpc_timeout = max(240.0, float(wait_timeout_sec) + 120.0)
+        create_params: Dict[str, Any] = {
+            "account": account,
+            "session_name": session_name,
+            "gpu": None if target_hw == "CPU" else target_hw,
+            "auto_failover": False,
+            "adopt_existing": adopt_existing,
+        }
+        if wait_timeout_sec > 0:
+            create_params["wait_timeout_sec"] = int(wait_timeout_sec)
+            create_params["wait_interval_sec"] = 60.0
+
+        try:
+            created = self._call_bridge("create_runtime", create_params, timeout=rpc_timeout)
+        except ColabLauncherError as exc:
+            # Handle stale 404/SESSION_EXISTS zombie session by rotating session name once
+            if exc.code == "SESSION_EXISTS" or "404" in str(exc):
+                rotated = f"{session_name}-{int(time.time()) % 10000}"
+                create_params["session_name"] = rotated
+                created = self._call_bridge("create_runtime", create_params, timeout=rpc_timeout)
+            else:
+                raise
+
         return {
-            "reused": False,
+            "reused": bool(created.get("adopted")),
             "session_name": created["session_name"],
             "hardware": created.get("hardware", target_hw),
             "endpoint": created.get("endpoint"),
+            "api_backend": created.get("api_backend"),
         }
 
     def upload_worker_files(
@@ -314,3 +476,6 @@ if rc is not None:
                 "stop_all_for_account": session_name is None,
             },
         )
+
+    def stop_all_runtimes(self) -> Dict[str, Any]:
+        return self._call_bridge("stop_all_runtimes", {}, timeout=90.0)

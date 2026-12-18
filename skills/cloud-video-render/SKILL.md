@@ -28,7 +28,7 @@ description: >-
 2. **`cost_aware` 三级算力降级（不写死账号）**：
    - 未传 `--account` 时自动按 **`cost_aware`** 路由：标准 `T4` 优先 Free 账号，`L4`/`A100`/`H100` 优先高 CCU 的 Pro 账号（`A100`/`H100` 受低 CCU 水位保护）。**凡使用 Pro 账号执行 GPU 渲染时默认统一传 `--gpu L4`**（未经确认禁升 `A100`/`H100`/`G4`，也不默认开 `T4`）。
    - **三级弹性兜底**：当 `--upscale none`（标准 2D 合成 / `--mini` 冒烟验证）且 Free `T4` 遭遇 `HTTP 503`/`429`/冷却时，按 `Free T4 -> 健康 Pro L4 (自动自毁) -> Free CPU (cvr-cpu + libx264)` 自动降级，**0 成本且不触发 GPU 限流**；日常 `--mini` 冒烟或无超分渲染也可直接传 `--gpu CPU`（兼容 `NONE`/`NULL` 归一化）。
-   - 若开启 `--upscale realesrgan`，**禁止降级 CPU**，无可用 GPU 时快速失败（`GPU_UNAVAILABLE_FOR_UPSCALE`）；需禁 CPU 兜底可传 `--no-cpu-fallback`。
+   - 若开启 `--upscale realesrgan` 或 `--lipsync wav2lip`，**禁止降级 CPU**，可传 `--wait-for-gpu <秒数>`（如 `300`）走 0-CCU 低频排卡，无可用 GPU 时快速失败；需禁 CPU 兜底可传 `--no-cpu-fallback`。
 3. **Pro 离线自动自毁（`--self-destruct`）**：
    - Pro 账号默认开启云端自毁：成片与日志确认落盘 Google Drive 后，Worker 在云端自动执行无头 `unassign` 销毁 VM，绝不空转烧 CCU；Free 账号默认保留实例（可用 `--no-self-destruct` / `--self-destruct` 覆盖）。
 4. **防误杀并行会话保护**：
@@ -37,6 +37,13 @@ description: >-
    - 存储跟随算力账号；可通过 `drive_root_paths` / `locked_drive_prefixes` 将指定账号网盘读写强制隔离在 `colab/cloud-video-render/<job_id>/` 内，绝不触碰存量目录。
 6. **AI 增强与日志静默**：`--upscale realesrgan` 仅建议精修短片/特写（全片默认 `none`）；`--lipsync wav2lip` 在卡通角色人脸 `< 0.60` 时自动平滑回退 2D 锚点口型；云端已默认关闭 tqdm、静默 HTTP/PIL 噪声并清理 ANSI。
 7. **动态进度与 `eta_sec` 精准轮询**：`status.json` 实时提供 `completed_segments` / `total_segments`、`completed_frames` / `total_frames`、`fps_effective` 与 `eta_sec`。若用户选择跟进等待，**首次查询 `status` 后应直接按 `eta_sec` 配合 `schedule` 定时复查**，避免高频盲询浪费上下文 Token。
+
+## 独立桌面 Studio（GUI + 右下角托盘）
+
+双击或运行纯 ASCII 脱钩引导器即可无黑框启动独立桌面端（默认 `127.0.0.1:18815`，含 3 张傻瓜渲染预设卡、账号绑定/解绑、3 态 Drive 授权直达引导与托盘「退出桌面端（保留离线云渲染）」/「释放云端 GPU」）：
+```powershell
+wscript.exe ".\run-gui.vbs"
+```
 
 ## 标准作业流程 (SOP)
 
@@ -66,7 +73,7 @@ description: >-
 & ".\run.ps1" submit `
   --manifest "<manifest_path>" `
   --gpu <T4|L4|CPU> `
-  [--account "<alias>"] [--upscale none|realesrgan] [--lipsync 2d|wav2lip] [--reuse-bundle "<drive_file_id>"] [--no-cpu-fallback]
+  [--account "<alias>"] [--upscale none|realesrgan] [--lipsync 2d|wav2lip] [--wait-for-gpu 300] [--reuse-bundle "<drive_file_id>"] [--no-cpu-fallback]
 ```
 返回 `job_id`、`drive_folder_url` 与 `self_destruct` 状态；若需全程等待可追加 `--wait`。
 

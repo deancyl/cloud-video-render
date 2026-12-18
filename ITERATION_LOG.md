@@ -1,5 +1,15 @@
 # Iteration Log — cloud-video-render
 
+## v2.0.0
+- **P1 独立桌面 Studio + 右下角托盘 + 3 张傻瓜渲染预设卡**：
+  - 新增 `desktop_shell.py`、`gui_server.py`、`presets.py` 及 `src/static/{index.html,styles.css,app.js}`，默认监听 `127.0.0.1:18815`（`SO_EXCLUSIVEADDRUSE` + Win32 单实例 Mutex + Edge/Chrome `--app` 私有 Profile）。
+  - 首页提供 **⚡ 零成本快速出片 / 🎬 高清 AI 增强成片 / 🗣️ 数字人口型成片** 3 张傻瓜预设卡 + 实时摘要条 + `<details>` 专业折叠区 + 脏表单守卫 + 增量大白话/原始双模日志 + `buildStale` 热更新提醒 + HTTP 409 防冲突二次确认弹窗。
+  - 新增纯 ASCII 无 BOM 脱钩引导器 `run-gui.vbs`、桌面快捷方式脚本 `create-shortcut.ps1` 与多尺寸图标 `assets/logo.ico`；托盘显式分流「退出桌面端（保留离线云渲染）」与「释放云端 GPU（停止全部算力）」。
+- **P0 内核层全面加固**：
+  - 新增 `bridge_worker_cli.py`，将 `colab_launcher.py` 升级为 `--serve` 常驻 NDJSON 桥接池 + `os.dup(1)` 隔离 + `CREATE_NO_WINDOW` + `is_transport_error()` 断连重建。
+  - 接通 `colab-bridge` 的 `wait_timeout_sec`（`--wait-for-gpu` 0-CCU 排卡）、`adopt_existing`、`ErrorInfo` 错误码（`NO_RUNTIMES`/`ACCOUNT_DENYLISTED`）与 404 会话轮换；修复 `--lipsync wav2lip` 禁止降级 CPU 的守卫。
+  - 升级 `drive_client.py` 补齐 3 态浏览器直达引导（`CREATE_GCP_PROJECT`/`ACCEPT_GCP_TOS`/`ENABLE_DRIVE_API`）与网络断连重建；`doctor` 纳入零子进程 `google-colab-cli >= 0.8.1` 版本门禁。
+
 ## v1.2.0
 - 新增硬件入参归一化（`NONE`/`NULL`/`CPU` -> `CPU`）与三级算力弹性降级（`Free T4 -> 健康 Pro T4 -> Free CPU (cvr-cpu + libx264)`），支持 `--no-cpu-fallback`；开启 `--upscale realesrgan` 时禁止降级 CPU 并返回 `GPU_UNAVAILABLE_FOR_UPSCALE`。
 - `cloud_engine.py` 与 `worker_bootstrap.py` 新增实时分段/帧数统计、`fps_effective`、`elapsed_sec` 与动态 `eta_sec` 输出。

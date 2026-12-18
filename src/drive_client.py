@@ -26,10 +26,23 @@ DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024  # Must be a multiple of 256 KiB
 class DriveClientError(RuntimeError):
     """Structured error raised by DriveClient."""
 
-    def __init__(self, message: str, *, code: str = "DRIVE_ERROR", status_code: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "DRIVE_ERROR",
+        status_code: Optional[int] = None,
+        action_required: Optional[Dict[str, Any]] = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.action_required = action_required
+        self.details: Dict[str, Any] = {}
+        if status_code is not None:
+            self.details["status_code"] = status_code
+        if action_required:
+            self.details["action_required"] = action_required
 
 
 def atomic_write_bytes(dest: Path | str, data: bytes) -> Path:
@@ -87,21 +100,30 @@ def resolve_and_enable_drive_quota_project(
     creds: Credentials,
     preferred_project_id: Optional[str] = None,
     *,
+    account: str = "default",
+    auto_enable: bool = True,
     timeout: float = 30.0,
 ) -> str:
-    """Resolve an ACTIVE GCP project and ensure drive.googleapis.com is enabled on it."""
+    """Resolve an ACTIVE GCP project and ensure drive.googleapis.com is enabled on it.
+
+    When manual user intervention is required, raises DriveClientError carrying
+    structured `action_required` guidance (CREATE_GCP_PROJECT / ACCEPT_GCP_TOS / ENABLE_DRIVE_API).
+    """
+    import urllib.parse
+
     if not creds.valid or not creds.token:
         if not creds.refresh_token:
             raise DriveClientError("Credentials expired without refresh_token.", code="NEED_AUTH")
         creds.refresh(GoogleAuthRequest())
     headers = {"Authorization": f"Bearer {creds.token}"}
+    aname = (account or "default").strip() or "default"
 
     project_id = (preferred_project_id or "").strip()
     if not project_id:
         resp = requests.get(
             "https://cloudresourcemanager.googleapis.com/v1/projects",
             headers=headers,
-            timeout=timeout,
+            timeout=(min(15.0, timeout), timeout),
         )
         if resp.status_code != 200:
             raise DriveClientError(
@@ -112,11 +134,24 @@ def resolve_and_enable_drive_quota_project(
         projects = resp.json().get("projects") or []
         active = [p.get("projectId") for p in projects if p.get("lifecycleState") == "ACTIVE" and p.get("projectId")]
         if not active:
-            raise DriveClientError("No ACTIVE GCP project found on this Google account for Drive API quota.", code="NO_ACTIVE_GCP_PROJECT")
+            raise DriveClientError(
+                f"No ACTIVE GCP project found on account '{aname}' for Drive API quota.",
+                code="CREATE_GCP_PROJECT",
+                status_code=404,
+                action_required={
+                    "code": "CREATE_GCP_PROJECT",
+                    "account": aname,
+                    "project_id": "",
+                    "url": "https://console.cloud.google.com/projectcreate",
+                    "button_label": f"打开浏览器为 {aname} 创建免费 GCP 项目",
+                    "message": f"账号 {aname} 尚未创建 GCP 项目，请点击按钮新建免费项目后再点「重新检测」。",
+                },
+            )
         project_id = str(active[0])
 
-    svc_url = f"https://serviceusage.googleapis.com/v1/projects/{project_id}/services/drive.googleapis.com"
-    check = requests.get(svc_url, headers=headers, timeout=timeout)
+    quoted_pid = urllib.parse.quote(project_id, safe="")
+    svc_url = f"https://serviceusage.googleapis.com/v1/projects/{quoted_pid}/services/drive.googleapis.com"
+    check = requests.get(svc_url, headers=headers, timeout=(min(15.0, timeout), timeout))
     if check.status_code != 200:
         raise DriveClientError(
             f"Failed checking drive.googleapis.com status on {project_id} ({check.status_code}): {check.text[:400]}",
@@ -126,12 +161,55 @@ def resolve_and_enable_drive_quota_project(
     if check.json().get("state") == "ENABLED":
         return project_id
 
-    en_resp = requests.post(f"{svc_url}:enable", headers=headers, json={}, timeout=timeout)
-    if en_resp.status_code not in (200, 201, 202):
+    tos_url = "https://console.developers.google.com/terms/universal"
+    enable_url = f"https://console.cloud.google.com/apis/library/drive.googleapis.com?project={quoted_pid}"
+    if not auto_enable:
         raise DriveClientError(
-            f"Failed enabling drive.googleapis.com on {project_id} ({en_resp.status_code}): {en_resp.text[:400]}",
-            code="DRIVE_API_ENABLE_FAILED",
+            f"Project {project_id} has not enabled drive.googleapis.com.",
+            code="ENABLE_DRIVE_API",
+            status_code=403,
+            action_required={
+                "code": "ENABLE_DRIVE_API",
+                "account": aname,
+                "project_id": project_id,
+                "url": tos_url,
+                "enable_url": enable_url,
+                "button_label": f"打开浏览器启用 Drive API（{aname}）",
+                "message": f"账号 {aname}（项目 {project_id}）尚未启用 Google Drive API，请同意条款或手动启用后点「重新检测」。",
+            },
+        )
+
+    en_resp = requests.post(f"{svc_url}:enable", headers=headers, json={}, timeout=(min(15.0, timeout), timeout))
+    if en_resp.status_code not in (200, 201, 202):
+        body_txt = en_resp.text[:500]
+        if "UREQ_TOS_NOT_ACCEPTED" in body_txt or "terms/universal" in body_txt:
+            raise DriveClientError(
+                f"Project {project_id} requires accepting Google Cloud Terms of Service.",
+                code="ACCEPT_GCP_TOS",
+                status_code=en_resp.status_code,
+                action_required={
+                    "code": "ACCEPT_GCP_TOS",
+                    "account": aname,
+                    "project_id": project_id,
+                    "url": tos_url,
+                    "enable_url": enable_url,
+                    "button_label": f"打开浏览器同意条款（{aname}）",
+                    "message": f"账号 {aname}（项目 {project_id}）需先在浏览器点击一次「同意条款」，完成后点「重新检测」。",
+                },
+            )
+        raise DriveClientError(
+            f"Failed enabling drive.googleapis.com on {project_id} ({en_resp.status_code}): {body_txt}",
+            code="ENABLE_DRIVE_API",
             status_code=en_resp.status_code,
+            action_required={
+                "code": "ENABLE_DRIVE_API",
+                "account": aname,
+                "project_id": project_id,
+                "url": enable_url,
+                "enable_url": enable_url,
+                "button_label": f"打开浏览器手动启用 Drive API（{aname}）",
+                "message": f"账号 {aname}（项目 {project_id}）自动启用 Drive API 返回 HTTP {en_resp.status_code}，请点按钮手动启用。",
+            },
         )
     op = en_resp.json()
     op_name = op.get("name")
@@ -141,7 +219,7 @@ def resolve_and_enable_drive_quota_project(
             op_r = requests.get(
                 f"https://serviceusage.googleapis.com/v1/{op_name}",
                 headers=headers,
-                timeout=timeout,
+                timeout=(min(15.0, timeout), timeout),
             )
             if op_r.status_code == 200 and op_r.json().get("done"):
                 break
@@ -194,13 +272,14 @@ class DriveClient:
         last_resp: Optional[requests.Response] = None
         extra_headers = kwargs.pop("headers", None)
         timeout = kwargs.pop("timeout", self.timeout)
+        req_timeout = (min(15.0, float(timeout)), float(timeout)) if isinstance(timeout, (int, float)) else timeout
         for attempt in range(max_attempts):
             try:
                 resp = self.http.request(
                     method,
                     url,
                     headers=self._headers(extra_headers),
-                    timeout=timeout,
+                    timeout=req_timeout,
                     **kwargs,
                 )
                 last_resp = resp
@@ -215,6 +294,11 @@ class DriveClient:
                 break
             except requests.RequestException as exc:
                 last_exc = exc
+                try:
+                    self.http.close()
+                except Exception:
+                    pass
+                self.http = requests.Session()
                 if attempt < max_attempts - 1:
                     time.sleep(min(12.0, 1.5 * (2 ** attempt)))
                     continue

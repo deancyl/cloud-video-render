@@ -8,3 +8,4 @@ data/*.json
 logs/*.log
 config/config.json
 *.zip
+*.lnk
