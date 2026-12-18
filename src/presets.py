@@ -72,10 +72,3 @@ RENDER_PRESETS: List[Dict[str, Any]] = [
         },
     },
 ]
-
-
-def get_preset_by_id(preset_id: str) -> Dict[str, Any]:
-    for item in RENDER_PRESETS:
-        if item["id"] == preset_id:
-            return item
-    return RENDER_PRESETS[0]

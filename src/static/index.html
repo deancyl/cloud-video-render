@@ -11,7 +11,7 @@
     <div class="brand">
       <div class="brand-badge">CVR</div>
       <div>
-        <h1>Cloud Video Render Studio <span class="ver-pill">v2.0.0</span></h1>
+        <h1>Cloud Video Render Studio <span class="ver-pill">v2.0.1</span></h1>
         <p class="subtitle">便携分镜清单 · Colab 离线脱钩渲染 · Google Drive 持久化</p>
       </div>
     </div>
@@ -22,6 +22,10 @@
     </div>
   </header>
 
+  <div id="errorBanner" class="banner banner-error hidden">
+    <span id="errorBannerMsg"></span>
+    <button id="btnDismissError" class="btn btn-ghost btn-xs" type="button">关闭</button>
+  </div>
   <div id="restartBanner" class="banner banner-warn hidden">
     <span>检测到后台或前端代码已更新，当前运行的是旧版本进程，建议退出托盘后重新打开 `run-gui.vbs`。</span>
   </div>
@@ -159,6 +163,7 @@
         <button id="btnCloseAccounts" class="btn btn-ghost btn-sm" type="button">关闭</button>
       </div>
       <div id="accountsTable" class="accounts-list"></div>
+      <div id="modalDriveFeedback" class="modal-feedback hidden"></div>
       <div class="oauth-box">
         <h4>绑定新 Google Colab 账号</h4>
         <div class="input-row">

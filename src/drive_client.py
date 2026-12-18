@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -507,11 +508,12 @@ class DriveClient:
         mime_type: str = "application/json",
         file_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        tmp_dir = Path.cwd()
-        tmp_path = tmp_dir / f".drive_tmp_{uuid.uuid4().hex[:10]}.bin"
+        tmp_path: Optional[Path] = None
         try:
-            with open(tmp_path, "wb") as fh:
+            with tempfile.NamedTemporaryFile(prefix=".drive_tmp_", suffix=".bin", delete=False) as fh:
                 fh.write(data)
+                fh.flush()
+                tmp_path = Path(fh.name)
             return self.upload_file_resumable(
                 tmp_path,
                 name,
@@ -520,7 +522,7 @@ class DriveClient:
                 file_id=file_id,
             )
         finally:
-            if tmp_path.exists():
+            if tmp_path is not None and tmp_path.exists():
                 try:
                     tmp_path.unlink()
                 except OSError:

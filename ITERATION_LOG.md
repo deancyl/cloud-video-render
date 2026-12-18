@@ -1,5 +1,17 @@
 # Iteration Log — cloud-video-render
 
+## v2.0.1
+- **桌面端体验闭环与高危断点修复**：
+  - `POST /api/manifests/pick` 强制 PowerShell UTF-8 输出编码 + `TopMost = $true` 父窗体 + 多编码安全解码，修复中文路径选择乱码与选择框被遮挡。
+  - `desktop_shell.py` 与 `run-gui.vbs` 新增 `data/gui_runtime.json` 动态端口持久化与读取，`run-gui.vbs` 移除硬编码 `--port 18815`，端口冲突自动换绑后双击快捷方式仍可精准唤醒。
+  - `ColabLauncher._call_bridge(..., isolated=True)` 为 `wait_timeout_sec > 0` 的 0-CCU 排卡启用独立临时 worker，消除 300 秒排卡对共享 `RLock` 的阻塞，并补全 `stdout` 句柄释放。
+  - `GET /api/jobs?sync_running=true`（12s 冷却 + 单飞锁）与 `POST /api/jobs/submit` 409 拦截前远端 Drive 核验，解决已完成离线任务触发假 409 冲突和无法自动点亮拉片按钮的问题。
+  - `#accountsModal` 内新增 `#modalDriveFeedback` 直接呈现 Drive 体检通过摘要与 3 态授权按钮；主界面新增 `#errorBanner`，后端所有异常分支统一写日志，前端按钮统一 loading 态防连点。
+- **安全加固、精简与测试覆盖**：
+  - 新增 `validate_job_id()` 正则与 `is_relative_to()` 边界守卫阻断 `/api/jobs/{job_id}/*` 目录穿越；前端新增 `escapeHtml()` 与 `safeHttpsUrl()` 消除 `innerHTML` XSS 风险；`DriveClient.upload_bytes_resumable()` 改用系统临时目录 `tempfile.NamedTemporaryFile`。
+  - 清理废弃的 `select_account_cost_aware()`、`get_preset_by_id()`、`GET /api/accounts` 与未使用的 `drive_preflight` RPC 转发桩。
+  - 新增 4 组高风险集成与回归单测（`20/20` 全通过），并补齐 `CHANGELOG.md`。
+
 ## v2.0.0
 - **P1 独立桌面 Studio + 右下角托盘 + 3 张傻瓜渲染预设卡**：
   - 新增 `desktop_shell.py`、`gui_server.py`、`presets.py` 及 `src/static/{index.html,styles.css,app.js}`，默认监听 `127.0.0.1:18815`（`SO_EXCLUSIVEADDRUSE` + Win32 单实例 Mutex + Edge/Chrome `--app` 私有 Profile）。

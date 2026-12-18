@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 import uuid
@@ -104,60 +105,6 @@ def _is_bucket_cooled_down(acc_dict: Dict[str, Any], gpu: str) -> bool:
         except Exception:
             return True
     return False
-
-
-def select_account_cost_aware(
-    launcher: ColabLauncher,
-    *,
-    gpu: str,
-    explicit_account: Optional[str],
-    default_account: str,
-    low_ccu_threshold: float = 15.0,
-) -> Tuple[str, str]:
-    """Select Colab account using cost_aware routing (Free for CPU/T4, Pro for L4/A100/H100)."""
-    accounts_resp = launcher.list_accounts(refresh_usage=False)
-    accounts = accounts_resp.get("accounts") or []
-    by_name = {str(a.get("account")): a for a in accounts if a.get("account")}
-
-    if explicit_account:
-        rec = by_name.get(explicit_account) or {}
-        tier = str(rec.get("tier") or "free").lower()
-        return explicit_account, tier
-
-    hw = normalize_gpu_option(gpu)
-    needs_pro_hw = hw in ("L4", "G4", "A100", "H100", "V5E1", "V6E1")
-    eligible = [a for a in accounts if not _is_bucket_cooled_down(a, hw)] or accounts
-
-    free_cands = [a for a in eligible if str(a.get("tier") or "free").lower() != "pro"]
-    pro_cands = sorted(
-        [a for a in eligible if str(a.get("tier") or "free").lower() == "pro"],
-        key=lambda a: float(a.get("ccu_balance") or 0.0),
-        reverse=True,
-    )
-
-    if needs_pro_hw:
-        if not pro_cands:
-            raise ColabLauncherError(
-                f"Hardware '{hw}' requires a Pro Colab account, but none are available.",
-                code="PRO_ACCOUNT_REQUIRED",
-            )
-        best = pro_cands[0]
-        if hw in ("A100", "H100") and float(best.get("ccu_balance") or 0.0) < float(low_ccu_threshold):
-            raise ColabLauncherError(
-                f"Pro account '{best['account']}' CCU balance ({best.get('ccu_balance')}) is below "
-                f"low_ccu_threshold ({low_ccu_threshold}) for {hw}.",
-                code="LOW_CCU_PROTECTION",
-            )
-        return str(best["account"]), "pro"
-
-    if free_cands:
-        chosen = next((a for a in free_cands if a.get("account") == default_account), free_cands[0])
-        return str(chosen["account"]), "free"
-    if pro_cands:
-        return str(pro_cands[0]["account"]), "pro"
-
-    rec = by_name.get(default_account) or {}
-    return default_account, str(rec.get("tier") or "free").lower()
 
 
 def _is_gpu_unavailable_error(exc: ColabLauncherError) -> bool:
@@ -402,8 +349,23 @@ def resolve_self_destruct(*, tier: str, explicit_flag: Optional[bool]) -> bool:
     return str(tier or "").lower() == "pro"
 
 
+_JOB_ID_RE = re.compile(r"^cvr-[A-Za-z0-9_-]{4,80}$")
+
+
+def validate_job_id(job_id: str) -> str:
+    cleaned = str(job_id or "").strip()
+    if not _JOB_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid job_id format: {job_id!r}")
+    return cleaned
+
+
 def _job_file(job_id: str) -> Path:
-    return TOOL_ROOT / "data" / "jobs" / f"{job_id}.json"
+    safe_id = validate_job_id(job_id)
+    jobs_root = (TOOL_ROOT / "data" / "jobs").resolve()
+    target = (jobs_root / f"{safe_id}.json").resolve()
+    if not target.is_relative_to(jobs_root):
+        raise ValueError(f"Job path escape blocked: {job_id!r}")
+    return target
 
 
 def _load_job(job_id: str) -> Dict[str, Any]:

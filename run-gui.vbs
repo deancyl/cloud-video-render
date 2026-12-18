@@ -1,13 +1,35 @@
 Option Explicit
 ' Pure ASCII detached launcher for Cloud Video Render Studio (no console window)
 
-Dim fso, shell, scriptDir, pywPath, mainPy, cmd, port, baseUrl
+Dim fso, shell, scriptDir, pywPath, mainPy, cmd, defaultPort, activePort, baseUrl
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
-port = 18815
-baseUrl = "http://127.0.0.1:" & CStr(port)
+defaultPort = 18815
+
+Function ReadRuntimePort(dirPath)
+    On Error Resume Next
+    Dim infoPath, ts, text, re, matches
+    infoPath = fso.BuildPath(dirPath, "data\gui_runtime.json")
+    If Not fso.FileExists(infoPath) Then
+        ReadRuntimePort = 0
+        Exit Function
+    End If
+    Set ts = fso.OpenTextFile(infoPath, 1, False)
+    text = ts.ReadAll
+    ts.Close
+    Set re = New RegExp
+    re.Pattern = """port""\s*:\s*(\d+)"
+    re.IgnoreCase = True
+    Set matches = re.Execute(text)
+    If matches.Count > 0 Then
+        ReadRuntimePort = CLng(matches(0).SubMatches(0))
+    Else
+        ReadRuntimePort = 0
+    End If
+    Err.Clear
+End Function
 
 Function ProbeHealth(url)
     On Error Resume Next
@@ -36,9 +58,21 @@ Sub TriggerOpenGui(url)
     Err.Clear
 End Sub
 
-If ProbeHealth(baseUrl) Then
-    TriggerOpenGui baseUrl
-    WScript.Quit 0
+activePort = ReadRuntimePort(scriptDir)
+If activePort > 0 Then
+    baseUrl = "http://127.0.0.1:" & CStr(activePort)
+    If ProbeHealth(baseUrl) Then
+        TriggerOpenGui baseUrl
+        WScript.Quit 0
+    End If
+End If
+
+If activePort <> defaultPort Then
+    baseUrl = "http://127.0.0.1:" & CStr(defaultPort)
+    If ProbeHealth(baseUrl) Then
+        TriggerOpenGui baseUrl
+        WScript.Quit 0
+    End If
 End If
 
 pywPath = fso.BuildPath(scriptDir, ".venv\Scripts\pythonw.exe")
@@ -52,6 +86,6 @@ If Not fso.FileExists(pywPath) Or Not fso.FileExists(mainPy) Then
     WScript.Quit 1
 End If
 
-cmd = fso.GetFile(pywPath).ShortPath & " " & fso.GetFile(mainPy).ShortPath & " gui --port " & CStr(port)
+cmd = fso.GetFile(pywPath).ShortPath & " " & fso.GetFile(mainPy).ShortPath & " gui"
 shell.Run cmd, 0, False
 WScript.Quit 0

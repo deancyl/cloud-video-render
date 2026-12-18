@@ -24,7 +24,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import main as cli_main
-from colab_launcher import CREATE_NO_WINDOW, ColabLauncher, ColabLauncherError, detect_colab_cli_info
+from colab_launcher import CREATE_NO_WINDOW, ColabLauncher, ColabLauncherError, _decode_bytes, detect_colab_cli_info
 from desktop_shell import (
     APP_ID,
     APP_TITLE,
@@ -32,13 +32,16 @@ from desktop_shell import (
     ShellConfig,
     acquire_single_instance_mutex,
     append_bounded_log,
+    clear_gui_runtime_info,
     compute_disk_build_id,
     ensure_valid_stdio,
     find_available_port,
     install_excepthooks,
     launch_app_window,
+    read_gui_runtime_info,
     run_tray_main_loop,
     wait_for_server_ready,
+    write_gui_runtime_info,
 )
 from drive_client import (
     DriveClient,
@@ -143,23 +146,56 @@ def _list_local_jobs() -> List[Dict[str, Any]]:
     return items
 
 
+def _sync_single_job_from_drive(cur_cfg: Dict[str, Any], rec: Dict[str, Any], *, timeout: float = 15.0) -> Dict[str, Any]:
+    job_id = cli_main.validate_job_id(str(rec.get("job_id") or ""))
+    creds = load_credentials_from_file(cli_main._token_path_for_account(cur_cfg, rec["account"]), persist=False)
+    quota_pid = rec.get("quota_project_id") or cli_main.resolve_quota_project_for_account(cur_cfg, rec["account"])
+    drive = DriveClient(creds, quota_project_id=quota_pid, timeout=timeout)
+    st = drive.read_json(rec["status_file_id"])
+    rec["status"] = st.get("status", rec.get("status"))
+    rec["remote_status"] = st
+    rec["updated_at"] = cli_main.utc_now_iso()
+    atomic_write_json(cli_main._job_file(job_id), rec)
+    return rec
+
+
 def create_app(
     *,
     runtime_state: Optional[Dict[str, Any]] = None,
     launcher_override: Optional[ColabLauncher] = None,
     file_log_fn: Optional[Callable[[str], None]] = None,
 ) -> FastAPI:
-    app = FastAPI(title=APP_TITLE, version="2.0.0")
+    app = FastAPI(title=APP_TITLE, version="2.0.1")
     started_build_id = compute_disk_build_id(SRC_DIR)
     started_at = datetime.now(timezone.utc).isoformat()
     state = runtime_state if runtime_state is not None else {"port": DEFAULT_PORT, "url": f"http://127.0.0.1:{DEFAULT_PORT}"}
     logs = LogBuffer(file_log_fn=file_log_fn)
-    logs.append("Cloud Video Render Studio v2.0.0 已启动，可随时离线提交渲染任务。", f"boot build_id={started_build_id}")
+    logs.append("Cloud Video Render Studio v2.0.1 已启动，可随时离线提交渲染任务。", f"boot build_id={started_build_id}")
 
     cfg = cli_main.load_tool_config()
     bridge_dir = Path(cfg.get("colab_bridge_dir") or (TOOL_ROOT.parent / "colab-bridge")).resolve()
     launcher_box: Dict[str, Optional[ColabLauncher]] = {"inst": launcher_override}
     launcher_lock = threading.Lock()
+    sync_lock = threading.Lock()
+    last_drive_sync_mono = {"ts": 0.0}
+
+    def sync_running_jobs_from_drive(cur_cfg: Dict[str, Any], *, max_jobs: int = 3, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - last_drive_sync_mono["ts"]) < 12.0:
+            return
+        if not sync_lock.acquire(blocking=force):
+            return
+        try:
+            now = time.monotonic()
+            if not force and (now - last_drive_sync_mono["ts"]) < 12.0:
+                return
+            last_drive_sync_mono["ts"] = now
+            running = [j for j in _list_local_jobs() if j.get("status") == "running" and j.get("status_file_id") and j.get("account")]
+            for rec in running[:max_jobs]:
+                with contextlib.suppress(Exception):
+                    _sync_single_job_from_drive(cur_cfg, rec, timeout=15.0)
+        finally:
+            sync_lock.release()
 
     def get_launcher() -> ColabLauncher:
         with launcher_lock:
@@ -186,7 +222,7 @@ def create_app(
         return {
             "ok": True,
             "app": APP_ID,
-            "version": "2.0.0",
+            "version": "2.0.1",
             "build_id": started_build_id,
             "disk_build_id": disk_build,
             "buildStale": stale,
@@ -231,7 +267,7 @@ def create_app(
         return {
             "ok": True,
             "app": APP_ID,
-            "version": "2.0.0",
+            "version": "2.0.1",
             "presets": RENDER_PRESETS,
             "accounts": accounts,
             "runtimes": runtimes,
@@ -240,22 +276,6 @@ def create_app(
             "jobs": _list_local_jobs()[:30],
             "default_account": cur_cfg.get("default_colab_account") or "",
         }
-
-    @app.get("/api/accounts")
-    def api_accounts(refresh: bool = False) -> Dict[str, Any]:
-        try:
-            launcher = get_launcher()
-            res = launcher.list_accounts(refresh_usage=refresh)
-            rts = (launcher.list_runtimes(sync_remote=refresh) or {}).get("runtimes") or []
-            cur_cfg = cli_main.load_tool_config()
-            accs = res.get("accounts") or []
-            for a in accs:
-                aname = str(a.get("account") or "")
-                if aname:
-                    a["drive_root_path"] = "/".join(cli_main.resolve_drive_root_path(cur_cfg, aname))
-            return {"ok": True, "accounts": accs, "runtimes": rts}
-        except ColabLauncherError as exc:
-            raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc
 
     @app.post("/api/accounts/login/start")
     def api_login_start(req: LoginStartReq) -> Dict[str, Any]:
@@ -268,6 +288,7 @@ def create_app(
             logs.append("已发起 Google 账号 OAuth 授权，请在浏览器完成后粘贴授权码。", json.dumps(res, ensure_ascii=False))
             return {"ok": True, **res}
         except ColabLauncherError as exc:
+            logs.append(f"发起 OAuth 授权失败（{exc.code}）：{exc}", str(exc), level="error")
             raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc)}) from exc
 
     @app.post("/api/accounts/login/finish")
@@ -282,6 +303,7 @@ def create_app(
             logs.append(f"账号 {res.get('account', '')} 绑定成功。", json.dumps(res, ensure_ascii=False))
             return {"ok": True, **res}
         except ColabLauncherError as exc:
+            logs.append(f"完成账号绑定失败（{exc.code}）：{exc}", str(exc), level="error")
             raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc)}) from exc
 
     @app.post("/api/accounts/remove")
@@ -291,6 +313,7 @@ def create_app(
             logs.append(f"已解绑 Google 账号：{req.account}", json.dumps(res, ensure_ascii=False))
             return {"ok": True, **res}
         except ColabLauncherError as exc:
+            logs.append(f"解绑账号 {req.account} 失败（{exc.code}）：{exc}", str(exc), level="error")
             raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc)}) from exc
 
     @app.post("/api/runtimes/stop-all")
@@ -300,6 +323,7 @@ def create_app(
             logs.append("已发送释放全部云端 GPU/CPU 算力指令。", json.dumps(res, ensure_ascii=False))
             return {"ok": True, "result": res}
         except ColabLauncherError as exc:
+            logs.append(f"释放全部云端算力失败（{exc.code}）：{exc}", str(exc), level="error")
             raise HTTPException(status_code=500, detail={"code": exc.code, "message": str(exc)}) from exc
 
     @app.post("/api/drive/preflight")
@@ -344,6 +368,7 @@ def create_app(
             logs.append(f"账号 {req.account} Google Drive 需要处理：{exc}", json.dumps(payload, ensure_ascii=False), level="warn")
             return JSONResponse(status_code=200, content=payload)
         except Exception as exc:
+            logs.append(f"账号 {req.account} Google Drive 体检异常：{exc}", str(exc), level="error")
             return JSONResponse(status_code=200, content={"ok": False, "account": req.account, "code": "DRIVE_PREFLIGHT_ERROR", "message": str(exc), "action_required": None})
 
     @app.post("/api/manifests/init-v14")
@@ -357,6 +382,7 @@ def create_app(
             logs.append(f"已生成分镜清单：{out.name}", str(out))
             return {"ok": True, "manifest_path": str(out), "mini": req.mini}
         except Exception as exc:
+            logs.append(f"生成分镜清单失败：{exc}", str(exc), level="error")
             raise HTTPException(status_code=400, detail={"code": "MANIFEST_INIT_FAILED", "message": str(exc)}) from exc
 
     @app.post("/api/manifests/pick")
@@ -364,30 +390,44 @@ def create_app(
         if os.name != "nt":
             raise HTTPException(status_code=400, detail={"code": "UNSUPPORTED_OS", "message": "Native file picker requires Windows."})
         ps_cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "Add-Type -AssemblyName System.Windows.Forms; "
+            "$owner = New-Object System.Windows.Forms.Form; "
+            "$owner.TopMost = $true; $owner.StartPosition = 'Manual'; $owner.Location = New-Object System.Drawing.Point(-32000, -32000); "
             "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
             "$dlg.Filter = 'Manifest JSON (*.json)|*.json|All Files (*.*)|*.*'; "
-            "$dlg.Title = '选择分镜 manifest.json'; "
-            "if ($dlg.ShowDialog() -eq 'OK') { [Console]::Out.Write($dlg.FileName) }"
+            "$dlg.Title = 'Select manifest.json'; "
+            "try { if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dlg.FileName) } } "
+            "finally { $owner.Dispose() }"
         )
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-STA", "-Command", ps_cmd],
-            capture_output=True,
-            creationflags=CREATE_NO_WINDOW,
-            timeout=120,
-        )
-        selected = proc.stdout.decode("utf-8", errors="replace").strip()
-        return {"ok": True, "manifest_path": selected}
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps_cmd],
+                capture_output=True,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=120,
+            )
+            selected = _decode_bytes(proc.stdout).strip()
+            return {"ok": True, "manifest_path": selected}
+        except Exception as exc:
+            logs.append(f"打开文件选择框失败：{exc}", str(exc), level="error")
+            raise HTTPException(status_code=400, detail={"code": "FILE_PICK_FAILED", "message": str(exc)}) from exc
 
     @app.get("/api/jobs")
-    def api_jobs() -> Dict[str, Any]:
+    def api_jobs(sync_running: bool = False) -> Dict[str, Any]:
+        if sync_running:
+            sync_running_jobs_from_drive(cli_main.load_tool_config(), max_jobs=3, force=False)
         return {"ok": True, "jobs": _list_local_jobs()[:40]}
 
     @app.post("/api/jobs/submit")
     def api_submit_job(req: SubmitJobReq) -> JSONResponse:
-        # Global conflict guard: warn when another local job is still running unless explicitly confirmed
+        cur_cfg = cli_main.load_tool_config()
+        # Verify running jobs against Drive before blocking with 409 so completed offline jobs never cause false alarms
         if not req.allow_concurrent:
             running_jobs = [j for j in _list_local_jobs() if j.get("status") == "running"]
+            if running_jobs:
+                sync_running_jobs_from_drive(cur_cfg, max_jobs=3, force=True)
+                running_jobs = [j for j in _list_local_jobs() if j.get("status") == "running"]
             if running_jobs:
                 return JSONResponse(
                     status_code=409,
@@ -398,8 +438,6 @@ def create_app(
                         "active_jobs": [j.get("job_id") for j in running_jobs[:5]],
                     },
                 )
-
-        cur_cfg = cli_main.load_tool_config()
         try:
             rec, _drive, _launcher = cli_main.submit_job_detached(
                 cur_cfg,
@@ -447,33 +485,33 @@ def create_app(
     def api_job_status(job_id: str) -> Dict[str, Any]:
         cur_cfg = cli_main.load_tool_config()
         try:
-            rec = cli_main._load_job(job_id)
-            creds = load_credentials_from_file(cli_main._token_path_for_account(cur_cfg, rec["account"]), persist=False)
-            quota_pid = rec.get("quota_project_id") or cli_main.resolve_quota_project_for_account(cur_cfg, rec["account"])
-            drive = DriveClient(creds, quota_project_id=quota_pid, timeout=30.0)
-            st = drive.read_json(rec["status_file_id"])
-            rec["status"] = st.get("status", rec.get("status"))
-            rec["remote_status"] = st
-            rec["updated_at"] = cli_main.utc_now_iso()
-            atomic_write_json(cli_main._job_file(job_id), rec)
+            safe_id = cli_main.validate_job_id(job_id)
+            rec = cli_main._load_job(safe_id)
+            rec = _sync_single_job_from_drive(cur_cfg, rec, timeout=30.0)
+            st = rec.get("remote_status") or {}
+            logs.append(f"任务 {safe_id} 进度已同步：{rec.get('status')} ({st.get('progress_pct', 0)}%)", json.dumps(st, ensure_ascii=False))
             return {"ok": True, "job": rec, "remote_status": st}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_JOB_ID", "message": str(exc)}) from exc
         except Exception as exc:
+            logs.append(f"查询任务 {job_id} 进度失败：{exc}", str(exc), level="error")
             raise HTTPException(status_code=400, detail={"code": "STATUS_ERROR", "message": str(exc)}) from exc
 
     @app.post("/api/jobs/{job_id}/pull")
     def api_job_pull(job_id: str) -> Dict[str, Any]:
         cur_cfg = cli_main.load_tool_config()
         try:
-            rec = cli_main._load_job(job_id)
+            safe_id = cli_main.validate_job_id(job_id)
+            rec = cli_main._load_job(safe_id)
             creds = load_credentials_from_file(cli_main._token_path_for_account(cur_cfg, rec["account"]), persist=False)
             quota_pid = rec.get("quota_project_id") or cli_main.resolve_quota_project_for_account(cur_cfg, rec["account"])
             drive = DriveClient(creds, quota_project_id=quota_pid, timeout=120.0)
             st = drive.read_json(rec["status_file_id"])
             if st.get("status") != "completed" or not st.get("output_file_id"):
                 raise HTTPException(status_code=400, detail={"code": "NOT_COMPLETED", "message": "任务尚未完成，暂时无法拉片。"})
-            dest_root = TOOL_ROOT / "data" / "outputs" / job_id
+            dest_root = TOOL_ROOT / "data" / "outputs" / safe_id
             dest_root.mkdir(parents=True, exist_ok=True)
-            out_name = st.get("output_filename") or f"{job_id}_1080p.mp4"
+            out_name = Path(str(st.get("output_filename") or f"{safe_id}_1080p.mp4")).name
             mp4_dest = drive.download_file(st["output_file_id"], dest_root / out_name)
             if st.get("log_file_id"):
                 drive.download_file(st["log_file_id"], dest_root / "render.log")
@@ -481,28 +519,42 @@ def create_app(
             rec["local_output_path"] = str(mp4_dest)
             rec["remote_status"] = st
             rec["updated_at"] = cli_main.utc_now_iso()
-            atomic_write_json(cli_main._job_file(job_id), rec)
+            atomic_write_json(cli_main._job_file(safe_id), rec)
             logs.append(f"成片已拉回本地：{mp4_dest.name}", str(mp4_dest))
             return {"ok": True, "output_path": str(mp4_dest), "job": rec}
         except HTTPException:
             raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_JOB_ID", "message": str(exc)}) from exc
         except Exception as exc:
+            logs.append(f"拉回任务 {job_id} 成片失败：{exc}", str(exc), level="error")
             raise HTTPException(status_code=400, detail={"code": "PULL_ERROR", "message": str(exc)}) from exc
 
     @app.post("/api/jobs/{job_id}/stop")
     def api_job_stop(job_id: str) -> Dict[str, Any]:
         try:
-            rec = cli_main._load_job(job_id)
+            safe_id = cli_main.validate_job_id(job_id)
+            rec = cli_main._load_job(safe_id)
             res = get_launcher().stop_runtime(account=rec["account"], session_name=rec.get("session_name"))
-            logs.append(f"已请求停止任务 {job_id} 对应的云端实例。", json.dumps(res, ensure_ascii=False))
+            logs.append(f"已请求停止任务 {safe_id} 对应的云端实例。", json.dumps(res, ensure_ascii=False))
             return {"ok": True, "result": res}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_JOB_ID", "message": str(exc)}) from exc
         except Exception as exc:
+            logs.append(f"停止任务 {job_id} 实例失败：{exc}", str(exc), level="error")
             raise HTTPException(status_code=400, detail={"code": "STOP_ERROR", "message": str(exc)}) from exc
 
     @app.post("/api/jobs/{job_id}/open-output")
     def api_job_open_output(job_id: str) -> Dict[str, Any]:
-        out_dir = (TOOL_ROOT / "data" / "outputs" / job_id).resolve()
-        target = out_dir if out_dir.exists() else (TOOL_ROOT / "data" / "outputs").resolve()
+        try:
+            safe_id = cli_main.validate_job_id(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_JOB_ID", "message": str(exc)}) from exc
+        outputs_root = (TOOL_ROOT / "data" / "outputs").resolve()
+        out_dir = (outputs_root / safe_id).resolve()
+        if not out_dir.is_relative_to(outputs_root):
+            raise HTTPException(status_code=400, detail={"code": "INVALID_JOB_ID", "message": "Output path escape blocked."})
+        target = out_dir if out_dir.exists() else outputs_root
         target.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
             subprocess.Popen(["explorer.exe", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -529,7 +581,9 @@ def run_gui_entry(*, port: int = 0, no_browser: bool = False, no_tray: bool = Fa
     shell_cfg = ShellConfig()
     _mutex, already_running = acquire_single_instance_mutex(shell_cfg.mutex_name)
     if already_running and not no_browser:
-        url_existing = f"http://127.0.0.1:{port or shell_cfg.default_port}"
+        rt_info = read_gui_runtime_info(data_dir)
+        active_port = int(rt_info.get("port") or port or shell_cfg.default_port)
+        url_existing = str(rt_info.get("url") or f"http://127.0.0.1:{active_port}")
         launch_app_window(url_existing, app_title=shell_cfg.app_title, data_dir=data_dir, log_fn=file_log)
         return 0
 
@@ -546,6 +600,7 @@ def run_gui_entry(*, port: int = 0, no_browser: bool = False, no_tray: bool = Fa
     srv_thread.start()
 
     if wait_for_server_ready(chosen_port, app_id=shell_cfg.app_id, timeout_sec=12.0):
+        write_gui_runtime_info(data_dir, port=chosen_port, url=url, app_id=shell_cfg.app_id)
         file_log(f"GUI 服务就绪：{url}")
         if not no_browser:
             launch_app_window(url, app_title=shell_cfg.app_title, data_dir=data_dir, log_fn=file_log)
@@ -561,6 +616,8 @@ def run_gui_entry(*, port: int = 0, no_browser: bool = False, no_tray: bool = Fa
 
     def on_exit_cleanup() -> None:
         server.should_exit = True
+        with contextlib.suppress(Exception):
+            clear_gui_runtime_info(data_dir, only_pid=os.getpid())
         with contextlib.suppress(Exception):
             app.state.get_launcher().close()
 

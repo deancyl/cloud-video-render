@@ -92,19 +92,6 @@ def _dispatch(svc: Any, action: str, params: Dict[str, Any]) -> Any:
             auto_create=bool(params.get("auto_create", False)),
             timeout_sec=params.get("timeout_sec"),
         )
-    if action == "drive_preflight":
-        from drive_preflight import resolve_and_enable_drive_api
-
-        account = str(params["account"])
-        sess = svc.auth_manager.get_authorized_session(account)
-        creds = sess.credentials
-        token = str(getattr(creds, "token", "") or "")
-        return resolve_and_enable_drive_api(
-            token,
-            account,
-            preferred_project_id=str(params.get("preferred_project_id") or ""),
-            auto_enable=bool(params.get("auto_enable", True)),
-        )
     raise ValueError(f"Unknown RPC action: {action}")
 
 

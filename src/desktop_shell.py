@@ -126,6 +126,54 @@ def wait_for_server_ready(port: int, app_id: str = APP_ID, timeout_sec: float = 
     return False
 
 
+def runtime_info_path(data_dir: Path) -> Path:
+    return Path(data_dir).resolve() / "gui_runtime.json"
+
+
+def write_gui_runtime_info(data_dir: Path, *, port: int, url: str, app_id: str = APP_ID) -> Path:
+    target = runtime_info_path(data_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    payload = {
+        "app": app_id,
+        "port": int(port),
+        "url": str(url),
+        "pid": os.getpid(),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
+    return target
+
+
+def read_gui_runtime_info(data_dir: Path) -> Dict[str, Any]:
+    path = runtime_info_path(data_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def clear_gui_runtime_info(data_dir: Path, *, only_pid: Optional[int] = None) -> None:
+    path = runtime_info_path(data_dir)
+    if not path.is_file():
+        return
+    if only_pid is not None:
+        info = read_gui_runtime_info(data_dir)
+        if info.get("pid") not in (None, only_pid):
+            return
+    with contextlib.suppress(OSError):
+        path.unlink()
+
+
 def acquire_single_instance_mutex(mutex_name: str = MUTEX_NAME) -> tuple[Optional[int], bool]:
     """Return (handle, already_running) using Win32 CreateMutexW."""
     if os.name != "nt":

@@ -19,13 +19,61 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function escapeHtml(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function safeHttpsUrl(url) {
+    const s = String(url || "").trim();
+    return /^https:\/\//i.test(s) ? s : "";
+  }
+
+  function extractErrorMessage(data, fallback = "操作失败，请查看运行日志。") {
+    if (!data || typeof data !== "object") return fallback;
+    if (typeof data.message === "string" && data.message) return data.message;
+    if (data.detail && typeof data.detail === "object" && data.detail.message) return String(data.detail.message);
+    if (typeof data.detail === "string" && data.detail) return data.detail;
+    return fallback;
+  }
+
+  function showError(msg) {
+    $("errorBannerMsg").textContent = String(msg || "操作失败");
+    $("errorBanner").classList.remove("hidden");
+  }
+
+  function clearError() {
+    $("errorBanner").classList.add("hidden");
+  }
+
+  async function withButtonBusy(btn, busyText, fn) {
+    if (!btn) return fn();
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = busyText;
+    try {
+      return await fn();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  }
+
   async function api(path, opts = {}) {
-    const resp = await fetch(path, {
-      headers: { "Content-Type": "application/json" },
-      ...opts,
-    });
-    const data = await resp.json().catch(() => ({}));
-    return { status: resp.status, ok: resp.ok, data };
+    try {
+      const resp = await fetch(path, {
+        headers: { "Content-Type": "application/json" },
+        ...opts,
+      });
+      const data = await resp.json().catch(() => ({}));
+      return { status: resp.status, ok: resp.ok, data };
+    } catch (err) {
+      return { status: 0, ok: false, data: { message: `网络请求失败：${err.message || err}` } };
+    }
   }
 
   function markDirty() {
@@ -94,10 +142,10 @@
       btn.type = "button";
       btn.className = `preset-card ${p.id === state.activePresetId ? "active" : ""}`;
       btn.innerHTML = `
-        <div class="preset-title"><span>${p.icon}</span><span>${p.title}</span></div>
-        <div class="preset-sub">${p.subtitle}</div>
+        <div class="preset-title"><span>${escapeHtml(p.icon)}</span><span>${escapeHtml(p.title)}</span></div>
+        <div class="preset-sub">${escapeHtml(p.subtitle)}</div>
         <div class="badge-row">
-          ${(p.badges || []).map((b) => `<span class="pill pill-${b.tone || "slate"}">${b.text}</span>`).join("")}
+          ${(p.badges || []).map((b) => `<span class="pill pill-${escapeHtml(b.tone || "slate")}">${escapeHtml(b.text)}</span>`).join("")}
         </div>
       `;
       btn.addEventListener("click", () => applyPreset(p.id, true));
@@ -147,8 +195,7 @@
       opt.textContent = `${a.account} (${tier}${ccu})`;
       sel.appendChild(opt);
     }
-    if (!state.formDirty && prev) sel.value = prev;
-    else if (prev) sel.value = prev;
+    if (prev) sel.value = prev;
   }
 
   function renderAccountsModal() {
@@ -162,20 +209,66 @@
       const row = document.createElement("div");
       row.className = "acc-row";
       const tierTone = a.tier === "pro" ? "amber" : "green";
+      const safeAcc = escapeHtml(a.account);
+      const safePath = escapeHtml(a.drive_root_path || "Antigravity_Cloud_Video_Renders");
+      const safeTier = escapeHtml((a.tier || "free").toUpperCase());
       row.innerHTML = `
         <div>
-          <div><strong>${a.account}</strong> <span class="pill pill-${tierTone}">${(a.tier || "free").toUpperCase()}</span></div>
-          <div class="job-meta">Drive 隔离目录：<code>${a.drive_root_path || "Antigravity_Cloud_Video_Renders"}</code>${a.ccu_balance != null ? ` · 余额 ${Number(a.ccu_balance).toFixed(2)} CCU` : ""}</div>
+          <div><strong>${safeAcc}</strong> <span class="pill pill-${tierTone}">${safeTier}</span></div>
+          <div class="job-meta">Drive 隔离目录：<code>${safePath}</code>${a.ccu_balance != null ? ` · 余额 ${Number(a.ccu_balance).toFixed(2)} CCU` : ""}</div>
         </div>
         <div class="job-actions">
-          <button class="btn btn-ghost btn-xs" data-act="preflight" data-acc="${a.account}">Drive 体检</button>
-          <button class="btn btn-danger-soft btn-xs" data-act="remove" data-acc="${a.account}">解绑</button>
+          <button class="btn btn-ghost btn-xs" data-act="preflight">Drive 体检</button>
+          <button class="btn btn-danger-soft btn-xs" data-act="remove">解绑</button>
         </div>
       `;
-      row.querySelector('[data-act="preflight"]').addEventListener("click", () => runDrivePreflight(a.account));
+      const btnPre = row.querySelector('[data-act="preflight"]');
+      btnPre.addEventListener("click", () => runDrivePreflight(a.account, btnPre));
       row.querySelector('[data-act="remove"]').addEventListener("click", () => removeAccount(a.account));
       wrap.appendChild(row);
     }
+  }
+
+  function showModalFeedback(kind, title, message, actionRequired = null, folderUrl = "") {
+    const box = $("modalDriveFeedback");
+    box.className = `modal-feedback modal-feedback-${kind}`;
+    box.innerHTML = "";
+    const strong = document.createElement("strong");
+    strong.textContent = title;
+    const p = document.createElement("div");
+    p.textContent = message;
+    box.appendChild(strong);
+    box.appendChild(p);
+    const actions = document.createElement("div");
+    actions.className = "banner-actions";
+    if (actionRequired) {
+      const targetUrl = safeHttpsUrl(actionRequired.url || actionRequired.enable_url);
+      if (targetUrl) {
+        const a = document.createElement("a");
+        a.className = "btn btn-primary btn-xs";
+        a.href = targetUrl;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = actionRequired.button_label || "打开浏览器处理";
+        actions.appendChild(a);
+      }
+      const recheck = document.createElement("button");
+      recheck.type = "button";
+      recheck.className = "btn btn-ghost btn-xs";
+      recheck.textContent = "重新检测";
+      recheck.addEventListener("click", () => runDrivePreflight(actionRequired.account || state.driveGuideAccount, recheck));
+      actions.appendChild(recheck);
+    } else if (safeHttpsUrl(folderUrl)) {
+      const a = document.createElement("a");
+      a.className = "btn btn-ghost btn-xs";
+      a.href = safeHttpsUrl(folderUrl);
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = "打开 Drive 隔离目录";
+      actions.appendChild(a);
+    }
+    if (actions.children.length) box.appendChild(actions);
+    box.classList.remove("hidden");
   }
 
   function showDriveGuide(actionRequired, account) {
@@ -187,22 +280,42 @@
     $("driveGuideTitle").textContent = `Google Drive 前置操作（${actionRequired.code}）`;
     $("driveGuideMsg").textContent = actionRequired.message || "";
     const link = $("driveGuideLink");
-    link.href = actionRequired.url || actionRequired.enable_url || "#";
+    link.href = safeHttpsUrl(actionRequired.url || actionRequired.enable_url) || "#";
     link.textContent = actionRequired.button_label || "打开浏览器处理";
     $("driveGuideBanner").classList.remove("hidden");
   }
 
-  async function runDrivePreflight(account) {
-    const res = await api("/api/drive/preflight", {
-      method: "POST",
-      body: JSON.stringify({ account, auto_enable: true, init_drive_folder: true }),
+  async function runDrivePreflight(account, btnEl = null) {
+    await withButtonBusy(btnEl, "体检中…", async () => {
+      const res = await api("/api/drive/preflight", {
+        method: "POST",
+        body: JSON.stringify({ account, auto_enable: true, init_drive_folder: true }),
+      });
+      if (res.data && res.data.ok) {
+        showDriveGuide(null);
+        clearError();
+        showModalFeedback(
+          "ok",
+          `账号 ${account} Google Drive 体检通过`,
+          `邮箱：${res.data.user || "-"} · 配额项目：${res.data.quota_project || "-"} · 目录：${res.data.drive_root_path || "-"}`,
+          null,
+          res.data.drive_folder_url || "",
+        );
+      } else if (res.data && res.data.action_required) {
+        showDriveGuide(res.data.action_required, account);
+        showModalFeedback(
+          "warn",
+          `Google Drive 前置操作（${res.data.action_required.code}）`,
+          res.data.action_required.message || res.data.message || "",
+          res.data.action_required,
+        );
+      } else {
+        const msg = extractErrorMessage(res.data, `账号 ${account} Google Drive 体检失败`);
+        showModalFeedback("error", `账号 ${account} 体检失败`, msg);
+        showError(msg);
+      }
+      await pollLogs();
     });
-    if (res.data.ok) {
-      showDriveGuide(null);
-    } else if (res.data.action_required) {
-      showDriveGuide(res.data.action_required, account);
-    }
-    await pollLogs();
   }
 
   async function removeAccount(account) {
@@ -210,7 +323,12 @@
       `解绑账号 ${account}`,
       `确认解绑 Google 账号 ${account} 并删除其本地 OAuth 凭据吗？`,
       async () => {
-        await api("/api/accounts/remove", { method: "POST", body: JSON.stringify({ account }) });
+        const res = await api("/api/accounts/remove", { method: "POST", body: JSON.stringify({ account }) });
+        if (!res.ok) {
+          showError(extractErrorMessage(res.data, `解绑账号 ${account} 失败`));
+        } else {
+          clearError();
+        }
         await refreshBootstrap(false);
         renderAccountsModal();
         await pollLogs();
@@ -231,42 +349,53 @@
       const eta = rs.eta_sec != null && j.status === "running" ? ` · 预计剩余 ${Math.round(rs.eta_sec)}s` : "";
       const segs = rs.total_segments ? ` · 分镜 ${rs.completed_segments || 0}/${rs.total_segments}` : "";
       const tone = j.status === "completed" ? "green" : (j.status === "failed" ? "danger" : "blue");
+      const driveUrl = safeHttpsUrl(j.drive_folder_url);
       const card = document.createElement("div");
       card.className = "job-card";
       card.innerHTML = `
         <div class="job-top">
-          <span class="job-id">${j.job_id}</span>
-          <span class="pill pill-${tone}">${j.status || "unknown"} ${pct.toFixed(0)}%</span>
+          <span class="job-id">${escapeHtml(j.job_id)}</span>
+          <span class="pill pill-${tone}">${escapeHtml(j.status || "unknown")} ${pct.toFixed(0)}%</span>
         </div>
         <div class="job-meta">
-          账号 ${j.account} · ${j.gpu || "?"} · ${j.upscale}/${j.lipsync}${segs}${eta}
+          账号 ${escapeHtml(j.account)} · ${escapeHtml(j.gpu || "?")} · ${escapeHtml(j.upscale)}/${escapeHtml(j.lipsync)}${escapeHtml(segs)}${escapeHtml(eta)}
         </div>
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, Math.max(0, pct))}%"></div></div>
         <div class="job-actions">
           <button class="btn btn-ghost btn-xs" data-act="status">查询 Drive 进度</button>
           <button class="btn btn-primary btn-xs" data-act="pull" ${j.status === "completed" ? "" : "disabled"}>拉回本地 MP4</button>
           <button class="btn btn-ghost btn-xs" data-act="open-out">打开本地目录</button>
-          ${j.drive_folder_url ? `<a class="btn btn-ghost btn-xs" href="${j.drive_folder_url}" target="_blank" rel="noopener">Drive 目录</a>` : ""}
+          ${driveUrl ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(driveUrl)}" target="_blank" rel="noopener">Drive 目录</a>` : ""}
           <button class="btn btn-danger-soft btn-xs" data-act="stop">停止云端实例</button>
         </div>
       `;
-      card.querySelector('[data-act="status"]').addEventListener("click", async () => {
-        await api(`/api/jobs/${encodeURIComponent(j.job_id)}/status`);
-        await refreshJobsOnly();
+      const btnStatus = card.querySelector('[data-act="status"]');
+      btnStatus.addEventListener("click", () => withButtonBusy(btnStatus, "同步中…", async () => {
+        const res = await api(`/api/jobs/${encodeURIComponent(j.job_id)}/status`);
+        if (!res.ok) showError(extractErrorMessage(res.data, "查询 Drive 进度失败"));
+        else clearError();
+        await refreshJobsOnly(false);
         await pollLogs();
-      });
-      card.querySelector('[data-act="pull"]').addEventListener("click", async () => {
-        await api(`/api/jobs/${encodeURIComponent(j.job_id)}/pull`, { method: "POST" });
-        await refreshJobsOnly();
+      }));
+      const btnPull = card.querySelector('[data-act="pull"]');
+      btnPull.addEventListener("click", () => withButtonBusy(btnPull, "下载中…", async () => {
+        const res = await api(`/api/jobs/${encodeURIComponent(j.job_id)}/pull`, { method: "POST" });
+        if (!res.ok) showError(extractErrorMessage(res.data, "拉回本地 MP4 失败"));
+        else clearError();
+        await refreshJobsOnly(false);
         await pollLogs();
-      });
+      }));
       card.querySelector('[data-act="open-out"]').addEventListener("click", async () => {
-        await api(`/api/jobs/${encodeURIComponent(j.job_id)}/open-output`, { method: "POST" });
+        const res = await api(`/api/jobs/${encodeURIComponent(j.job_id)}/open-output`, { method: "POST" });
+        if (!res.ok) showError(extractErrorMessage(res.data, "打开本地目录失败"));
       });
-      card.querySelector('[data-act="stop"]').addEventListener("click", async () => {
-        await api(`/api/jobs/${encodeURIComponent(j.job_id)}/stop`, { method: "POST" });
+      const btnStop = card.querySelector('[data-act="stop"]');
+      btnStop.addEventListener("click", () => withButtonBusy(btnStop, "停止中…", async () => {
+        const res = await api(`/api/jobs/${encodeURIComponent(j.job_id)}/stop`, { method: "POST" });
+        if (!res.ok) showError(extractErrorMessage(res.data, "停止云端实例失败"));
+        else clearError();
         await pollLogs();
-      });
+      }));
       list.appendChild(card);
     }
   }
@@ -328,8 +457,11 @@
         return;
       }
       if (res.data.ok) {
+        clearError();
         clearDirty();
-        await refreshJobsOnly();
+        await refreshJobsOnly(false);
+      } else {
+        showError(extractErrorMessage(res.data, "提交渲染任务失败"));
       }
     } finally {
       btn.disabled = false;
@@ -338,8 +470,9 @@
     }
   }
 
-  async function refreshJobsOnly() {
-    const res = await api("/api/jobs");
+  async function refreshJobsOnly(syncRunning = false) {
+    const query = syncRunning ? "?sync_running=true" : "";
+    const res = await api(`/api/jobs${query}`);
     if (res.data && res.data.ok) {
       state.jobs = res.data.jobs || [];
       renderJobs();
@@ -394,77 +527,106 @@
       if ($(id).tagName === "INPUT") $(id).addEventListener("input", markDirty);
     }
 
-    $("btnPickManifest").addEventListener("click", async () => {
+    $("btnDismissError").addEventListener("click", clearError);
+
+    $("btnPickManifest").addEventListener("click", () => withButtonBusy($("btnPickManifest"), "选择中…", async () => {
       const res = await api("/api/manifests/pick", { method: "POST" });
-      if (res.data && res.data.manifest_path) {
+      if (!res.ok) {
+        showError(extractErrorMessage(res.data, "打开文件选择框失败"));
+      } else if (res.data && res.data.manifest_path) {
+        clearError();
         $("manifestInput").value = res.data.manifest_path;
         markDirty();
       }
-    });
+    }));
 
-    $("btnInitMini").addEventListener("click", async () => {
+    $("btnInitMini").addEventListener("click", () => withButtonBusy($("btnInitMini"), "生成中…", async () => {
       const res = await api("/api/manifests/init-v14", { method: "POST", body: JSON.stringify({ mini: true }) });
-      if (res.data && res.data.manifest_path) {
+      if (res.ok && res.data && res.data.manifest_path) {
+        clearError();
         $("manifestInput").value = res.data.manifest_path;
         markDirty();
+      } else {
+        showError(extractErrorMessage(res.data, "生成 V14 冒烟清单失败"));
       }
       await pollLogs();
-    });
+    }));
 
-    $("btnInitFull").addEventListener("click", async () => {
+    $("btnInitFull").addEventListener("click", () => withButtonBusy($("btnInitFull"), "生成中…", async () => {
       const res = await api("/api/manifests/init-v14", { method: "POST", body: JSON.stringify({ mini: false }) });
-      if (res.data && res.data.manifest_path) {
+      if (res.ok && res.data && res.data.manifest_path) {
+        clearError();
         $("manifestInput").value = res.data.manifest_path;
         markDirty();
+      } else {
+        showError(extractErrorMessage(res.data, "生成 V14 完整清单失败"));
       }
       await pollLogs();
-    });
+    }));
 
     $("btnSubmit").addEventListener("click", () => submitJob());
-    $("btnRefreshJobs").addEventListener("click", refreshJobsOnly);
+    $("btnRefreshJobs").addEventListener("click", () => withButtonBusy($("btnRefreshJobs"), "刷新中…", () => refreshJobsOnly(true)));
 
     $("btnAccounts").addEventListener("click", async () => {
       await refreshBootstrap(false);
       renderAccountsModal();
+      $("modalDriveFeedback").classList.add("hidden");
       $("accountsModal").classList.remove("hidden");
     });
     $("btnCloseAccounts").addEventListener("click", () => $("accountsModal").classList.add("hidden"));
 
-    $("btnLoginStart").addEventListener("click", async () => {
+    $("btnLoginStart").addEventListener("click", () => withButtonBusy($("btnLoginStart"), "拉起授权…", async () => {
       const hint = $("loginHintInput").value.trim() || null;
       const res = await api("/api/accounts/login/start", {
         method: "POST",
         body: JSON.stringify({ account_hint: hint, open_browser: true }),
       });
-      if (res.data && res.data.flow_id) {
+      if (res.ok && res.data && res.data.flow_id) {
+        clearError();
         state.pendingFlowId = res.data.flow_id;
         $("loginFinishRow").classList.remove("hidden");
+        showModalFeedback("warn", "已发起 OAuth 授权", "请在弹出的浏览器中完成 Google 登录，然后将回调链接或授权码粘贴到下方。");
+      } else {
+        const msg = extractErrorMessage(res.data, "发起 OAuth 授权失败");
+        showModalFeedback("error", "发起 OAuth 授权失败", msg);
+        showError(msg);
       }
       await pollLogs();
-    });
+    }));
 
-    $("btnLoginFinish").addEventListener("click", async () => {
+    $("btnLoginFinish").addEventListener("click", () => withButtonBusy($("btnLoginFinish"), "绑定中…", async () => {
       const code = $("loginCodeInput").value.trim();
-      if (!code || !state.pendingFlowId) return;
+      if (!code || !state.pendingFlowId) {
+        showModalFeedback("error", "缺少授权码", "请先粘贴浏览器返回的授权码或完整回调链接。");
+        return;
+      }
       const res = await api("/api/accounts/login/finish", {
         method: "POST",
         body: JSON.stringify({ flow_id: state.pendingFlowId, code }),
       });
-      if (res.data && res.data.ok) {
+      if (res.ok && res.data && res.data.ok) {
+        clearError();
         $("loginCodeInput").value = "";
         $("loginFinishRow").classList.add("hidden");
+        showModalFeedback("ok", "账号绑定成功", `已成功绑定账号：${res.data.account || ""}`);
         await refreshBootstrap(false);
         renderAccountsModal();
+      } else {
+        const msg = extractErrorMessage(res.data, "完成账号绑定失败");
+        showModalFeedback("error", "账号绑定失败", msg);
+        showError(msg);
       }
       await pollLogs();
-    });
+    }));
 
     $("btnStopAllGpu").addEventListener("click", () => {
       openConfirm(
         "释放全部云端 GPU 算力",
         "确认停止全部已绑定 Colab 账号上的活跃云端运行时吗？",
         async () => {
-          await api("/api/runtimes/stop-all", { method: "POST" });
+          const res = await api("/api/runtimes/stop-all", { method: "POST" });
+          if (!res.ok) showError(extractErrorMessage(res.data, "释放云端算力失败"));
+          else clearError();
           await pollLogs();
         },
       );
@@ -509,13 +671,17 @@
   async function init() {
     bindEvents();
     await refreshBootstrap(true);
+    if (state.jobs.some((j) => j.status === "running")) {
+      await refreshJobsOnly(true);
+    }
     await pollLogs();
     await pollHealth();
     setInterval(pollLogs, 2500);
     setInterval(pollHealth, 10000);
     setInterval(() => {
-      if (!state.formDirty) refreshJobsOnly();
-    }, 8000);
+      const hasRunning = state.jobs.some((j) => j.status === "running");
+      refreshJobsOnly(hasRunning);
+    }, 15000);
   }
 
   init();

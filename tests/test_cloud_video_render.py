@@ -316,7 +316,7 @@ class TestPluginBundleContract(unittest.TestCase):
         meta = json.loads(plugin_path.read_text(encoding="utf-8-sig"))
         self.assertEqual(meta.get("name"), "cloud-video-render")
         self.assertEqual(meta.get("displayName"), "Cloud Video Render")
-        self.assertEqual(meta.get("version"), "2.0.0")
+        self.assertEqual(meta.get("version"), "2.0.1")
         self.assertEqual(meta.get("logo"), "assets/logo.svg")
         self.assertTrue(set(meta.keys()).issubset(self.ALLOWED_PLUGIN_KEYS))
         prompts = meta.get("suggestedPrompts")
@@ -469,12 +469,30 @@ class TestV11MultiAccountAndSafety(unittest.TestCase):
                 {"account": "pro_user", "tier": "pro", "ccu_balance": 199.5, "cooldowns": {}},
             ]
         }
+        launcher.ensure_runtime.side_effect = lambda **kw: {
+            "reused": False,
+            "session_name": kw["session_name"],
+            "hardware": kw.get("gpu") or "CPU",
+            "endpoint": "ep-test",
+        }
 
-        acc_t4, tier_t4 = cli_main.select_account_cost_aware(launcher, gpu="T4", explicit_account=None, default_account="free_user")
-        self.assertEqual((acc_t4, tier_t4), ("free_user", "free"))
+        alloc_t4 = cli_main.allocate_runtime_with_fallback(
+            launcher,
+            requested_gpu="T4",
+            upscale_mode="none",
+            explicit_account=None,
+            default_account="free_user",
+        )
+        self.assertEqual((alloc_t4["account"], alloc_t4["tier"]), ("free_user", "free"))
 
-        acc_l4, tier_l4 = cli_main.select_account_cost_aware(launcher, gpu="L4", explicit_account=None, default_account="free_user")
-        self.assertEqual((acc_l4, tier_l4), ("pro_user", "pro"))
+        alloc_l4 = cli_main.allocate_runtime_with_fallback(
+            launcher,
+            requested_gpu="L4",
+            upscale_mode="none",
+            explicit_account=None,
+            default_account="free_user",
+        )
+        self.assertEqual((alloc_l4["account"], alloc_l4["tier"]), ("pro_user", "pro"))
 
         self.assertTrue(cli_main.resolve_self_destruct(tier="pro", explicit_flag=None))
         self.assertFalse(cli_main.resolve_self_destruct(tier="free", explicit_flag=None))
@@ -779,6 +797,121 @@ class TestV20KernelAndDesktopStudio(unittest.TestCase):
         logs_r = client.get("/api/logs?since=0")
         self.assertEqual(logs_r.status_code, 200)
         self.assertGreaterEqual(logs_r.json()["last_seq"], 1)
+
+    def test_persistent_bridge_worker_ping_and_crash_recovery(self) -> None:
+        import colab_launcher
+
+        bridge_dir = TOOL_ROOT.parent / "colab-bridge"
+        if not (bridge_dir / ".venv" / "Scripts" / "python.exe").exists():
+            self.skipTest("colab-bridge .venv not present in standalone test environment")
+
+        launcher = colab_launcher.ColabLauncher(bridge_dir)
+        try:
+            res1 = launcher._call_bridge("ping", {}, timeout=20.0)
+            self.assertEqual(res1, {"pong": True})
+            self.assertIsNotNone(launcher._worker)
+            # Simulate abrupt subprocess crash -> must auto-recycle and succeed on next call
+            launcher._worker._proc.kill()
+            launcher._worker._proc.wait(timeout=5)
+            res2 = launcher._call_bridge("ping", {}, timeout=20.0)
+            self.assertEqual(res2, {"pong": True})
+        finally:
+            launcher.close()
+
+    def test_job_id_traversal_blocked_and_gui_runtime_info_roundtrip(self) -> None:
+        from fastapi.testclient import TestClient
+        import desktop_shell
+        import gui_server
+        import main as cli_main
+
+        self.assertEqual(cli_main.validate_job_id("cvr-20261218-120000-ab12cd"), "cvr-20261218-120000-ab12cd")
+        for bad in ("../config", "..\\..\\secret", "evil/job", "not-cvr-123"):
+            with self.assertRaises(ValueError):
+                cli_main.validate_job_id(bad)
+
+        fake_launcher = MagicMock()
+        app = gui_server.create_app(launcher_override=fake_launcher)
+        client = TestClient(app)
+
+        r1 = client.post("/api/jobs/..%2F..%2Fconfig/open-output")
+        self.assertIn(r1.status_code, (400, 404))
+        r1b = client.post("/api/jobs/..config/open-output")
+        self.assertEqual(r1b.status_code, 400)
+        r2 = client.get("/api/jobs/bad_id/status")
+        self.assertEqual(r2.status_code, 400)
+
+        with tempfile.TemporaryDirectory() as td:
+            ddir = Path(td)
+            desktop_shell.write_gui_runtime_info(ddir, port=18816, url="http://127.0.0.1:18816")
+            info = desktop_shell.read_gui_runtime_info(ddir)
+            self.assertEqual(info["port"], 18816)
+            self.assertEqual(info["url"], "http://127.0.0.1:18816")
+            desktop_shell.clear_gui_runtime_info(ddir, only_pid=os.getpid())
+            self.assertEqual(desktop_shell.read_gui_runtime_info(ddir), {})
+
+    def test_submit_409_conflict_auto_clears_and_drive_preflight_route(self) -> None:
+        from fastapi.testclient import TestClient
+        import gui_server
+
+        fake_launcher = MagicMock()
+        app = gui_server.create_app(launcher_override=fake_launcher)
+        client = TestClient(app)
+
+        # Case 1: Active running job stays running -> HTTP 409 ACTIVE_JOB_CONFLICT
+        running_rec = {"job_id": "cvr-20261218-000001-aaaaaa", "status": "running"}
+        with patch.object(gui_server, "_list_local_jobs", return_value=[running_rec]), \
+             patch.object(gui_server, "_sync_single_job_from_drive", return_value=running_rec):
+            r409 = client.post("/api/jobs/submit", json={"manifest": "dummy.json"})
+            self.assertEqual(r409.status_code, 409)
+            self.assertEqual(r409.json()["code"], "ACTIVE_JOB_CONFLICT")
+
+        # Case 2: Drive preflight returns structured 3-state action_required
+        err = drive_client.DriveClientError(
+            "TOS required",
+            code="ACCEPT_GCP_TOS",
+            status_code=403,
+            action_required={"code": "ACCEPT_GCP_TOS", "url": "https://console.developers.google.com/terms/universal"},
+        )
+        with patch.object(gui_server, "load_credentials_from_file", return_value=MagicMock()), \
+             patch.object(gui_server, "resolve_and_enable_drive_quota_project", side_effect=err):
+            rp = client.post("/api/drive/preflight", json={"account": "demo_acc"})
+            self.assertEqual(rp.status_code, 200)
+            pdata = rp.json()
+            self.assertFalse(pdata["ok"])
+            self.assertEqual(pdata["action_required"]["code"], "ACCEPT_GCP_TOS")
+
+    def test_isolated_wait_for_gpu_and_upload_bytes_clean_cwd(self) -> None:
+        import colab_launcher
+
+        launcher = object.__new__(colab_launcher.ColabLauncher)
+        launcher.bridge_dir = TOOL_ROOT.parent / "colab-bridge"
+        launcher.venv_python = Path(sys.executable)
+        seen_isolated = []
+
+        def _fake_call(action, params=None, timeout=180.0, *, isolated=False):
+            seen_isolated.append((action, isolated))
+            return {"session_name": "cvr-render", "hardware": "T4", "endpoint": "ep-1"}
+
+        with patch.object(launcher, "list_runtimes", return_value={"runtimes": []}), \
+             patch.object(launcher, "_call_bridge", side_effect=_fake_call):
+            launcher.ensure_runtime(account="acc1", gpu="T4", wait_timeout_sec=300)
+            launcher.ensure_runtime(account="acc1", gpu="T4", wait_timeout_sec=0)
+        self.assertEqual(seen_isolated, [("create_runtime", True), ("create_runtime", False)])
+
+        creds = MagicMock(valid=True, token="tok", refresh_token="ref")
+        dc = drive_client.DriveClient(creds, quota_project_id="p1")
+        with tempfile.TemporaryDirectory() as td:
+            old_cwd = os.getcwd()
+            os.chdir(td)
+            try:
+                seen_paths = []
+                with patch.object(dc, "upload_file_resumable", side_effect=lambda p, *a, **kw: (seen_paths.append(Path(p)), {"id": "f1"})[1]):
+                    res = dc.upload_bytes_resumable(b'{"ok":true}', "status.json", parent_id="dir1")
+                self.assertEqual(res["id"], "f1")
+                self.assertEqual(list(Path(td).iterdir()), [])
+                self.assertFalse(seen_paths[0].exists())
+            finally:
+                os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

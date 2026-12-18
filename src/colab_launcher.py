@@ -183,6 +183,10 @@ class _PersistentBridgeWorker:
         if self._proc.poll() is None:
             with contextlib.suppress(Exception):
                 self._proc.kill()
+                self._proc.wait(timeout=1.0)
+        with contextlib.suppress(Exception):
+            if self._proc.stdout and not self._proc.stdout.closed:
+                self._proc.stdout.close()
 
 
 class ColabLauncher:
@@ -219,21 +223,40 @@ class ColabLauncher:
             self._worker = _PersistentBridgeWorker(self.venv_python, self._worker_cli)
         return self._worker
 
-    def _call_bridge(self, action: str, params: Optional[Dict[str, Any]] = None, timeout: float = 180.0) -> Dict[str, Any]:
+    def _call_bridge(
+        self,
+        action: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: float = 180.0,
+        *,
+        isolated: bool = False,
+    ) -> Dict[str, Any]:
         payload = {"bridge_dir": str(self.bridge_dir), "action": action, "params": params or {}}
         last_exc: Optional[Exception] = None
         for attempt in range(2):
-            with self._lock:
-                worker = self._ensure_worker_unlocked()
+            if isolated:
+                tmp_worker = _PersistentBridgeWorker(self.venv_python, self._worker_cli)
                 try:
-                    parsed = worker.call(payload, timeout=timeout)
+                    parsed = tmp_worker.call(payload, timeout=timeout)
                 except Exception as exc:
-                    worker.close()
-                    self._worker = None
                     last_exc = exc
                     if attempt == 0 and is_transport_error(exc):
                         continue
                     raise ColabLauncherError(str(exc), code="COLAB_RPC_TRANSPORT_ERROR") from exc
+                finally:
+                    tmp_worker.close()
+            else:
+                with self._lock:
+                    worker = self._ensure_worker_unlocked()
+                    try:
+                        parsed = worker.call(payload, timeout=timeout)
+                    except Exception as exc:
+                        worker.close()
+                        self._worker = None
+                        last_exc = exc
+                        if attempt == 0 and is_transport_error(exc):
+                            continue
+                        raise ColabLauncherError(str(exc), code="COLAB_RPC_TRANSPORT_ERROR") from exc
 
             if parsed.get("ok"):
                 return parsed["result"]
@@ -244,7 +267,8 @@ class ColabLauncher:
             details = err.get("details") if isinstance(err.get("details"), dict) else {}
 
             if attempt == 0 and is_transport_error(msg):
-                self.close()
+                if not isolated:
+                    self.close()
                 time.sleep(0.4)
                 continue
             raise ColabLauncherError(msg, code=code, details=details)
@@ -276,13 +300,6 @@ class ColabLauncher:
 
     def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
         return self._call_bridge("list_runtimes", {"account": account, "sync_remote": sync_remote})
-
-    def drive_preflight(self, *, account: str, preferred_project_id: str = "", auto_enable: bool = True) -> Dict[str, Any]:
-        return self._call_bridge(
-            "drive_preflight",
-            {"account": account, "preferred_project_id": preferred_project_id, "auto_enable": auto_enable},
-            timeout=60.0,
-        )
 
     def ensure_runtime(
         self,
@@ -345,14 +362,15 @@ class ColabLauncher:
             create_params["wait_timeout_sec"] = int(wait_timeout_sec)
             create_params["wait_interval_sec"] = 60.0
 
+        use_isolated = int(wait_timeout_sec or 0) > 0
         try:
-            created = self._call_bridge("create_runtime", create_params, timeout=rpc_timeout)
+            created = self._call_bridge("create_runtime", create_params, timeout=rpc_timeout, isolated=use_isolated)
         except ColabLauncherError as exc:
             # Handle stale 404/SESSION_EXISTS zombie session by rotating session name once
             if exc.code == "SESSION_EXISTS" or "404" in str(exc):
                 rotated = f"{session_name}-{int(time.time()) % 10000}"
                 create_params["session_name"] = rotated
-                created = self._call_bridge("create_runtime", create_params, timeout=rpc_timeout)
+                created = self._call_bridge("create_runtime", create_params, timeout=rpc_timeout, isolated=use_isolated)
             else:
                 raise
 

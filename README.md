@@ -1,4 +1,6 @@
-# cloud-video-render (v2.0.0)
+# cloud-video-render (v2.0.1)
+
+> 完整更新记录（大白话 + 技术细节）请查看 [CHANGELOG.md](./CHANGELOG.md)。
 
 结合 `/gemini-web`（可选 AI 净图与 I2V 动态镜头补齐）、`/colab`（常驻 NDJSON 桥接池 + GPU/CPU 三级弹性渲染 + 0-CCU 排卡）、**Google Drive API v3**（多账号隔离持久化 + 3 态授权引导）与 **独立桌面 Studio（GUI + 右下角托盘 + 3 张傻瓜渲染预设卡）** 的线上离线视频渲染工具，并打包为独立 Antigravity 插件 `/cloud-video-render`。
 
@@ -12,7 +14,7 @@
 wscript.exe .\run-gui.vbs
 ```
 
-## v2.0.0 核心特性
+## v2.0.x 核心特性
 
 1. **独立桌面 Studio + 右下角托盘 + 3 张傻瓜预设卡**：
    - 首页仅呈现 **⚡ 零成本快速出片 / 🎬 高清 AI 增强成片 / 🗣️ 数字人口型成片** 3 张场景卡，底部实时摘要条联动展示，专业参数折叠收纳；
