@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import struct
 import subprocess
 import sys
 import tempfile
@@ -14,7 +13,6 @@ import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import cv2
 import numpy as np
 from PIL import Image
 
@@ -316,7 +314,7 @@ class TestPluginBundleContract(unittest.TestCase):
         meta = json.loads(plugin_path.read_text(encoding="utf-8-sig"))
         self.assertEqual(meta.get("name"), "cloud-video-render")
         self.assertEqual(meta.get("displayName"), "Cloud Video Render")
-        self.assertEqual(meta.get("version"), "2.0.1")
+        self.assertEqual(meta.get("version"), "2.0.2")
         self.assertEqual(meta.get("logo"), "assets/logo.svg")
         self.assertTrue(set(meta.keys()).issubset(self.ALLOWED_PLUGIN_KEYS))
         prompts = meta.get("suggestedPrompts")
@@ -912,6 +910,79 @@ class TestV20KernelAndDesktopStudio(unittest.TestCase):
                 self.assertFalse(seen_paths[0].exists())
             finally:
                 os.chdir(old_cwd)
+
+    def test_submit_job_detached_stops_newly_allocated_runtime_on_failure(self) -> None:
+        import main as cli_main
+
+        fake_launcher = MagicMock()
+        alloc_new = {
+            "account": "acc_pro",
+            "tier": "pro",
+            "requested_gpu": "L4",
+            "gpu": "L4",
+            "fallback_used": False,
+            "fallback_reason": None,
+            "session_name": "cvr-render",
+            "runtime_endpoint": "ep-pro-1",
+            "runtime_reused": False,
+            "self_destruct": True,
+            "preferred_encoder": "h264_nvenc",
+        }
+        with patch.object(cli_main, "allocate_runtime_with_fallback", return_value=alloc_new), \
+             patch.object(cli_main, "load_credentials_from_file", return_value=MagicMock()), \
+             patch.object(cli_main, "resolve_and_enable_drive_quota_project", side_effect=RuntimeError("drive boom")):
+            with self.assertRaisesRegex(RuntimeError, "drive boom"):
+                cli_main.submit_job_detached(
+                    {"default_colab_account": "acc_pro"},
+                    manifest="dummy.json",
+                    explicit_account="acc_pro",
+                    gpu="L4",
+                    upscale="none",
+                    lipsync="2d",
+                    reuse_bundle=None,
+                    preferred_encoder=None,
+                    force_replace=False,
+                    explicit_self_destruct=True,
+                    launcher_override=fake_launcher,
+                )
+        fake_launcher.stop_runtime.assert_called_once_with(account="acc_pro", session_name="cvr-render")
+
+        # Reused runtime must NOT be stopped on submission failure
+        fake_launcher.reset_mock()
+        alloc_reused = {**alloc_new, "runtime_reused": True}
+        with patch.object(cli_main, "allocate_runtime_with_fallback", return_value=alloc_reused), \
+             patch.object(cli_main, "load_credentials_from_file", return_value=MagicMock()), \
+             patch.object(cli_main, "resolve_and_enable_drive_quota_project", side_effect=RuntimeError("drive boom 2")):
+            with self.assertRaisesRegex(RuntimeError, "drive boom 2"):
+                cli_main.submit_job_detached(
+                    {"default_colab_account": "acc_pro"},
+                    manifest="dummy.json",
+                    explicit_account="acc_pro",
+                    gpu="L4",
+                    upscale="none",
+                    lipsync="2d",
+                    reuse_bundle=None,
+                    preferred_encoder=None,
+                    force_replace=False,
+                    explicit_self_destruct=True,
+                    launcher_override=fake_launcher,
+                )
+        fake_launcher.stop_runtime.assert_not_called()
+
+    def test_packager_rejects_missing_master_audio_without_hardcoded_user_path(self) -> None:
+        src_text = (SRC_DIR / "packager.py").read_text(encoding="utf-8-sig")
+        self.assertNotIn("C:\\Users\\sample_user", src_text)
+        self.assertNotIn("uploaded_media_1795766775994", src_text)
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, {"CVR_MASTER_AUDIO": ""}, clear=False):
+                with self.assertRaises(packager.PackagerError) as ctx:
+                    packager.generate_v14_beta2_manifest(Path(td), Path(td) / "out.json")
+            self.assertIn("master_audio_path", str(ctx.exception).lower())
+
+    def test_worker_upload_list_includes_split_modules(self) -> None:
+        main_src = (SRC_DIR / "main.py").read_text(encoding="utf-8-sig")
+        self.assertIn('"audio_viseme.py"', main_src)
+        self.assertTrue((WORKER_DIR / "audio_viseme.py").is_file())
 
 
 if __name__ == "__main__":

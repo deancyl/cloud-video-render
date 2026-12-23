@@ -55,8 +55,8 @@ def _detect_gpu() -> Dict[str, Any]:
                 "gpu_memory": parts[1] if len(parts) > 1 else None,
                 "driver": parts[2] if len(parts) > 2 else None,
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger("cloud_video_render.worker").debug("GPU detection skipped: %s", exc)
     return {"has_gpu": False, "gpu_name": None, "gpu_memory": None, "driver": None}
 
 
@@ -76,7 +76,7 @@ def _ensure_dependencies(logger: logging.Logger) -> None:
             missing.append(pkg)
     if missing:
         logger.info("Installing missing packages: %s", missing)
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=True, timeout=300)
 
 
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
@@ -167,8 +167,8 @@ def _shred_file(path: Path) -> None:
                 fh.flush()
                 os.fsync(fh.fileno())
             path.unlink()
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger("cloud_video_render.worker").debug("Credential shred cleanup error: %s", exc)
 
 
 def main() -> int:

@@ -7,12 +7,15 @@ with minimal dependencies (`google-auth`, `requests`).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+logger = logging.getLogger("cloud_video_render.drive")
 
 import requests
 from google.auth.transport.requests import Request as GoogleAuthRequest
@@ -297,8 +300,8 @@ class DriveClient:
                 last_exc = exc
                 try:
                     self.http.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logger.debug("Drive HTTP session close error: %s", close_exc)
                 self.http = requests.Session()
                 if attempt < max_attempts - 1:
                     time.sleep(min(12.0, 1.5 * (2 ** attempt)))

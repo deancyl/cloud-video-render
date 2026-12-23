@@ -1,4 +1,4 @@
-# cloud-video-render (v2.0.1)
+# cloud-video-render (v2.0.2)
 
 > 完整更新记录（大白话 + 技术细节）请查看 [CHANGELOG.md](./CHANGELOG.md)。
 

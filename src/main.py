@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import os
 import re
 import sys
 import time
@@ -11,6 +13,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("cloud_video_render.main")
 
 SRC_DIR = Path(__file__).resolve().parent
 TOOL_ROOT = SRC_DIR.parent
@@ -53,16 +57,16 @@ def _persist_quota_project(account: str, project_id: str) -> None:
         if isinstance(qmap, dict) and qmap.get(account) != project_id:
             qmap[account] = project_id
             atomic_write_json(cfg_path, raw)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Failed to persist quota project for %s: %s", account, exc)
 
 
 def resolve_quota_project_for_account(cfg: Dict[str, Any], account: str) -> Optional[str]:
     qmap = cfg.get("drive_quota_projects")
     if isinstance(qmap, dict) and qmap.get(account):
         return str(qmap[account])
-    legacy_acc = cfg.get("default_colab_account") or "default"
-    if account == legacy_acc and cfg.get("drive_quota_project"):
+    legacy_acc = str(cfg.get("default_colab_account") or "").strip()
+    if legacy_acc and account == legacy_acc and cfg.get("drive_quota_project"):
         return str(cfg["drive_quota_project"])
     return None
 
@@ -474,7 +478,10 @@ def cmd_doctor(cfg: Dict[str, Any], account: str, *, init_drive_folder: bool = F
 
 
 def cmd_init_v14(cfg: Dict[str, Any], out_path: Optional[str], mini: bool) -> int:
-    ai_dir = Path(cfg.get("ai_video_workspace_dir") or ".").resolve()
+    raw_ai_dir = str(cfg.get("ai_video_workspace_dir") or os.environ.get("CVR_AI_VIDEO_DIR") or "").strip()
+    if not raw_ai_dir:
+        raise PackagerError("ai_video_workspace_dir is not configured in config.json (or CVR_AI_VIDEO_DIR env var).")
+    ai_dir = Path(raw_ai_dir).resolve()
     default_name = "v14_beta2_mini_manifest.json" if mini else "v14_beta2_manifest.json"
     dest = Path(out_path).resolve() if out_path else (TOOL_ROOT / "data" / default_name)
     out = generate_v14_beta2_manifest(ai_dir, dest, mini=mini)
@@ -579,7 +586,7 @@ def submit_job_detached(
 ) -> Tuple[Dict[str, Any], DriveClient, ColabLauncher]:
     bridge_dir = Path(cfg.get("colab_bridge_dir") or (TOOL_ROOT.parent / "colab-bridge")).resolve()
     launcher = launcher_override or ColabLauncher(bridge_dir)
-    default_account = cfg.get("default_colab_account") or "default"
+    default_account = str(cfg.get("default_colab_account") or "").strip()
     low_ccu_threshold = float(cfg.get("pro_low_ccu_threshold") or 15.0)
 
     # Check/allocate runtime BEFORE Drive uploads so conflicts fail fast without orphan bundles
@@ -604,108 +611,118 @@ def submit_job_detached(
     runtime_endpoint = alloc["runtime_endpoint"]
     self_destruct = alloc["self_destruct"]
     effective_encoder = alloc["preferred_encoder"]
+    newly_allocated = not bool(alloc.get("runtime_reused"))
 
-    job_id = f"cvr-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    token_path = _token_path_for_account(cfg, account)
-    creds = load_credentials_from_file(token_path, persist=False)
-    preferred_pid = resolve_quota_project_for_account(cfg, account)
-    quota_pid = resolve_and_enable_drive_quota_project(
-        creds,
-        preferred_project_id=preferred_pid,
-        account=account,
-    )
-    _persist_quota_project(account, quota_pid)
-
-    drive = DriveClient(creds, quota_project_id=quota_pid, timeout=90.0)
-    root_parts = resolve_drive_root_path(cfg, account)
-    job_folder_id = drive.ensure_folder_path([*root_parts, job_id])
-    job_folder_url = drive.web_view_url(job_folder_id, is_folder=True)
-
-    if reuse_bundle:
-        bundle_file_id = reuse_bundle
-        bundle_info = {"reused": True, "bundle_file_id": bundle_file_id}
-    else:
-        bundle_zip_path = TOOL_ROOT / "data" / "bundles" / f"{job_id}_bundle.zip"
-        pkg = build_job_bundle(manifest, bundle_zip_path)
-        up_bundle = drive.upload_file_resumable(
-            bundle_zip_path,
-            "job_bundle.zip",
-            parent_id=job_folder_id,
-            mime_type="application/zip",
-        )
-        bundle_file_id = str(up_bundle["id"])
-        bundle_info = {
-            "reused": False,
-            "bundle_file_id": bundle_file_id,
-            "file_count": pkg["file_count"],
-            "zip_size_bytes": pkg["zip_size_bytes"],
-        }
-
-    init_status = {
-        "job_id": job_id,
-        "status": "queued",
-        "stage": "submitted_to_drive",
-        "progress_pct": 0.0,
-        "message": "Bundle uploaded; launching detached worker.",
-        "folder_web_url": job_folder_url,
-        "self_destruct": self_destruct,
-        "updated_at": utc_now_iso(),
-    }
-    status_file_id = drive.upsert_json(init_status, "status.json", job_folder_id)
-
-    staging_dir = TOOL_ROOT / "data" / "jobs" / f".staging_{job_id}"
-    staging_dir.mkdir(parents=True, exist_ok=True)
     try:
-        output_filename = f"{job_id}_1080p.mp4"
-        job_cfg = {
-            "job_id": job_id,
-            "quota_project_id": quota_pid,
-            "drive_folder_id": job_folder_id,
-            "status_file_id": status_file_id,
-            "bundle_file_id": bundle_file_id,
-            "manifest_rel": "manifest.json",
-            "upscale_mode": upscale,
-            "lipsync_mode": lipsync,
-            "preferred_encoder": effective_encoder,
-            "output_filename": output_filename,
-            "model_dir": "/content/cvr_models",
-            "self_destruct": self_destruct,
-            "runtime_endpoint": runtime_endpoint,
-        }
-        cfg_file = staging_dir / "job_config.json"
-        cred_file = staging_dir / "oauth_cred.json"
-        atomic_write_json(cfg_file, job_cfg)
-        atomic_write_json(cred_file, json.loads(creds.to_json()))
+        job_id = f"cvr-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        token_path = _token_path_for_account(cfg, account)
+        creds = load_credentials_from_file(token_path, persist=False)
+        preferred_pid = resolve_quota_project_for_account(cfg, account)
+        quota_pid = resolve_and_enable_drive_quota_project(
+            creds,
+            preferred_project_id=preferred_pid,
+            account=account,
+        )
+        _persist_quota_project(account, quota_pid)
 
-        remote_subdir = f"cvr_{job_id}"
-        launcher.upload_worker_files(
-            account=account,
-            session_name=session_name,
-            remote_subdir=remote_subdir,
-            files_map={
-                "drive_client.py": SRC_DIR / "drive_client.py",
-                "ai_enhancers.py": SRC_DIR / "worker" / "ai_enhancers.py",
-                "cloud_engine.py": SRC_DIR / "worker" / "cloud_engine.py",
-                "worker_bootstrap.py": SRC_DIR / "worker" / "worker_bootstrap.py",
-                "job_config.json": cfg_file,
-                "oauth_cred.json": cred_file,
-            },
-        )
-        launch_res = launcher.launch_detached_worker(
-            account=account,
-            session_name=session_name,
-            remote_subdir=remote_subdir,
-        )
-    finally:
-        for p in staging_dir.glob("*"):
+        drive = DriveClient(creds, quota_project_id=quota_pid, timeout=90.0)
+        root_parts = resolve_drive_root_path(cfg, account)
+        job_folder_id = drive.ensure_folder_path([*root_parts, job_id])
+        job_folder_url = drive.web_view_url(job_folder_id, is_folder=True)
+
+        if reuse_bundle:
+            bundle_file_id = reuse_bundle
+            bundle_info = {"reused": True, "bundle_file_id": bundle_file_id}
+        else:
+            bundle_zip_path = TOOL_ROOT / "data" / "bundles" / f"{job_id}_bundle.zip"
+            pkg = build_job_bundle(manifest, bundle_zip_path)
+            up_bundle = drive.upload_file_resumable(
+                bundle_zip_path,
+                "job_bundle.zip",
+                parent_id=job_folder_id,
+                mime_type="application/zip",
+            )
+            bundle_file_id = str(up_bundle["id"])
+            bundle_info = {
+                "reused": False,
+                "bundle_file_id": bundle_file_id,
+                "file_count": pkg["file_count"],
+                "zip_size_bytes": pkg["zip_size_bytes"],
+            }
+
+        init_status = {
+            "job_id": job_id,
+            "status": "queued",
+            "stage": "submitted_to_drive",
+            "progress_pct": 0.0,
+            "message": "Bundle uploaded; launching detached worker.",
+            "folder_web_url": job_folder_url,
+            "self_destruct": self_destruct,
+            "updated_at": utc_now_iso(),
+        }
+        status_file_id = drive.upsert_json(init_status, "status.json", job_folder_id)
+
+        staging_dir = TOOL_ROOT / "data" / "jobs" / f".staging_{job_id}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            output_filename = f"{job_id}_1080p.mp4"
+            job_cfg = {
+                "job_id": job_id,
+                "quota_project_id": quota_pid,
+                "drive_folder_id": job_folder_id,
+                "status_file_id": status_file_id,
+                "bundle_file_id": bundle_file_id,
+                "manifest_rel": "manifest.json",
+                "upscale_mode": upscale,
+                "lipsync_mode": lipsync,
+                "preferred_encoder": effective_encoder,
+                "output_filename": output_filename,
+                "model_dir": "/content/cvr_models",
+                "self_destruct": self_destruct,
+                "runtime_endpoint": runtime_endpoint,
+            }
+            cfg_file = staging_dir / "job_config.json"
+            cred_file = staging_dir / "oauth_cred.json"
+            atomic_write_json(cfg_file, job_cfg)
+            atomic_write_json(cred_file, json.loads(creds.to_json()))
+
+            remote_subdir = f"cvr_{job_id}"
+            launcher.upload_worker_files(
+                account=account,
+                session_name=session_name,
+                remote_subdir=remote_subdir,
+                files_map={
+                    "drive_client.py": SRC_DIR / "drive_client.py",
+                    "ai_enhancers.py": SRC_DIR / "worker" / "ai_enhancers.py",
+                    "audio_viseme.py": SRC_DIR / "worker" / "audio_viseme.py",
+                    "cloud_engine.py": SRC_DIR / "worker" / "cloud_engine.py",
+                    "worker_bootstrap.py": SRC_DIR / "worker" / "worker_bootstrap.py",
+                    "job_config.json": cfg_file,
+                    "oauth_cred.json": cred_file,
+                },
+            )
+            launch_res = launcher.launch_detached_worker(
+                account=account,
+                session_name=session_name,
+                remote_subdir=remote_subdir,
+            )
+        finally:
+            for p in staging_dir.glob("*"):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
             try:
-                p.unlink()
+                staging_dir.rmdir()
             except OSError:
                 pass
-        try:
-            staging_dir.rmdir()
-        except OSError:
-            pass
+    except Exception:
+        if newly_allocated:
+            try:
+                launcher.stop_runtime(account=account, session_name=session_name)
+            except Exception as stop_exc:
+                logger.warning("Rollback stop_runtime failed (%s/%s): %s", account, session_name, stop_exc)
+        raise
 
     job_record = {
         "job_id": job_id,
@@ -817,15 +834,15 @@ def cmd_jobs() -> int:
                     "created_at": d.get("created_at"),
                     "drive_folder_url": d.get("drive_folder_url"),
                 })
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Skipping unreadable job record %s: %s", p.name, exc)
     print(json.dumps({"ok": True, "jobs": items}, ensure_ascii=False, indent=2))
     return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     cfg = load_tool_config()
-    default_account = cfg.get("default_colab_account") or "default"
+    default_account = str(cfg.get("default_colab_account") or "").strip()
     default_gpu = cfg.get("default_gpu") or "T4"
 
     parser = argparse.ArgumentParser(prog="cloud-video-render", description="Cloud offline video renderer via gemini-web + Colab + Drive")
@@ -835,7 +852,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_doc.add_argument("--account", default=default_account)
     p_doc.add_argument("--init-drive-folder", action="store_true", help="Verify/create account's isolated Drive root folder")
 
-    p_init = sub.add_parser("init-v14-manifest", help="Generate portable V14 Beta2 manifest from AI视频 workspace")
+    p_init = sub.add_parser("init-v14-manifest", help="Generate portable V14 Beta2 manifest from local video workspace")
     p_init.add_argument("--out", help="Output manifest JSON path")
     p_init.add_argument("--mini", action="store_true", help="Generate 2-segment fast verification manifest")
 

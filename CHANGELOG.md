@@ -4,6 +4,33 @@
 
 ---
 
+## v2.0.2（防 GPU 空转止费、防永久卡死、彻底去硬编码与架构瘦身）
+
+这一版基于全系列只读自查复核，把最容易“悄悄烧额度”或“云端卡死不退出”的底层暗伤一次性补齐，并把核心大文件拆成更清爽的模块，后续维护和二次开发都更省心。
+
+### 1. 不再白烧 Pro 额度，云端命令不再永久卡死
+- **提交中途失败自动回收新开的云端 GPU，绝不空转扣费**：
+  - *人话*：以前如果刚抢到一张 Pro 显卡，结果后面 Google Drive 没开权限、本地素材缺文件或上传断网报错了，这张卡可能还傻傻挂在云端继续计费。现在只要是本次新开的卡，中途任何一步失败都会自动立刻关停释放；如果是复用原本就在跑的卡，则绝不会误杀。
+  - *技术细节*：`main.py:submit_job_detached()` 将 `allocate_runtime_with_fallback()` 之后的 Drive 预检、打包、上传与 `launch_detached_worker()` 全部纳入 `try ... except Exception` 保护；捕获异常且 `not alloc["runtime_reused"]` 时自动调用 `launcher.stop_runtime()` 回收并记录告警日志。
+- **所有 FFmpeg 与依赖安装子进程加上硬超时兜底**：
+  - *人话*：不管是云端装包还是 FFmpeg 音频转码、主视频编码、最终混音，都不会因为异常素材或网络抖动无限期挂死。
+  - *技术细节*：`worker/audio_viseme.py`（音频重采样 `timeout=300`）、`worker/cloud_engine.py`（`proc.wait(timeout=max(600, int(total_dur * 20)))` 超时强杀、混音 `timeout=max(300, int(total_dur * 10))`）与 `worker/worker_bootstrap.py`（`pip install` `timeout=300`）全部补齐超时保护，同时将静默 `except Exception: pass` 改为可读的 `logger.debug()` 日志。
+
+### 2. 零硬编码残留与隐私防线加固
+- **彻底清掉个人路径与默认账号硬编码**：
+  - *人话*：新机器或分享给别人用时，不会再莫名其妙去读作者本机的某个音频文件或个人账号名，缺少路径时会直接给出清晰提示。
+  - *技术细节*：移除 `packager.py` 的硬编码个人音频路径（改为支持 `--master-audio`、`CVR_MASTER_AUDIO` 环境变量或工作区约定 `master_vo.wav`）、移除 `main.py` / `gui_server.py` / `config.example.json` 中的本机路径与个人账号回退；补齐 `.gitignore` 对 `data/cvr-profile/`、`data/edge-profile/`、`config/config.json`、`*.mp4`、`*.wav` 的覆盖。
+
+### 3. 核心模块拆分解耦与测试加码
+- **桌面服务与渲染引擎按职责拆分，对外接口 100% 兼容**：
+  - *人话*：把原来塞在一个文件里的几百行路由和音频嘴型算法拆分成独立清晰的小模块，改功能不容易互相牵连，云端打包上传也已自动带上新模块。
+  - *技术细节*：
+    - `gui_server.py:create_app()` 拆出 `routes_accounts.py`（OAuth/停卡/Drive 体检）与 `routes_jobs.py`（Manifest/任务提交/状态/拉片/停机/打开目录）两个 FastAPI `APIRouter`，主工厂函数大幅瘦身；
+    - `worker/cloud_engine.py` 抽离 `worker/audio_viseme.py`（音频重采样、嘴型包络分析与 2.5D 嘴部合成）并保持符号重导出，同步更新 `main.py:upload_worker_files()` 远端上传清单；
+    - 清理全仓未使用顶层导入，新增 3 个 TDD 回归单测（GPU 失败回滚、无硬编码音频校验、拆分模块上传清单校验），全套单测扩充至 **23/23** 全通过。
+
+---
+
 ## v2.0.1（桌面端体验闭环、并发解耦与安全加固）
 
 这一版基于全仓库 `/ponytail-audit` 深度审计，把桌面端从“能跑起来”彻底打磨成“怎么点都顺手、不乱码、不卡死、不误拦”。

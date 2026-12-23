@@ -1,6 +1,6 @@
 {
   "name": "cloud-video-render",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "结合 gemini-web 与 Colab GPU/CPU 的线上离线视频渲染工具与桌面 Studio（支持 Google Drive 持久化、3 态引导与 Pro 离线自毁）",
   "settings": {
     "log_level": "INFO",

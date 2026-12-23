@@ -5,7 +5,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import json
-import os
+import logging
 import queue
 import re
 import subprocess
@@ -14,6 +14,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("cloud_video_render.launcher")
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 MIN_COLAB_CLI_VERSION = (0, 8, 1)
@@ -128,8 +130,8 @@ class _PersistentBridgeWorker:
                 line = _decode_bytes(raw).strip()
                 if line:
                     self._resp_q.put(line)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Bridge reader loop terminated: %s", exc)
         finally:
             self._resp_q.put(None)
 

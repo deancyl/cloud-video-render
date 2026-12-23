@@ -8,7 +8,7 @@ import os
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 STORE_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".mp3", ".aac"}
 
@@ -248,8 +248,22 @@ def generate_v14_beta2_manifest(
     dir_kf = v7_root / "01_纯净关键帧_喂视频模型"
     dir_vid = v7_root / "06_AI动态视频片段_进剪映"
 
-    default_ext_vo = (root / "master_audio.wav").resolve()
-    vo_path = Path(master_audio_path).resolve() if master_audio_path else default_ext_vo
+    env_vo = str(os.environ.get("CVR_MASTER_AUDIO") or "").strip()
+    if master_audio_path:
+        vo_path = Path(master_audio_path).resolve()
+    elif env_vo:
+        vo_path = Path(env_vo).resolve()
+    else:
+        candidates = [
+            lib_dir / "master_vo.wav",
+            v7_root / "master_vo.wav",
+        ]
+        found = next((c.resolve() for c in candidates if c.is_file()), None)
+        if found is None:
+            raise PackagerError(
+                "master_audio_path is required (pass --master-audio, set CVR_MASTER_AUDIO, or place master_vo.wav under workspace)."
+            )
+        vo_path = found
     if not vo_path.exists():
         raise PackagerError(f"Master VO audio not found: {vo_path}")
 

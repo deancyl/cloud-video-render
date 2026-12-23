@@ -4,8 +4,12 @@ __pycache__/
 data/jobs/
 data/bundles/
 data/outputs/
+data/cvr-profile/
+data/edge-profile/
 data/*.json
-logs/*.log
 config/config.json
+logs/*.log
+*.mp4
+*.wav
 *.zip
 *.lnk
